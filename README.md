@@ -47,11 +47,35 @@ Edit `.env`, then apply changes with `docker compose up -d --force-recreate --wa
 | Setting | Purpose |
 | --- | --- |
 | `BIND_IP`, `APP_URL` | Host IPv4 address and exact HTTPS origin, including port. The Host and Origin headers must match. Use the matching certificate. |
-| `DATA_DIR` | Dedicated writable directory for the shared tree. Defaults to `./files`. |
+| `DATA_DIR` | Host folder or directory on a mounted drive. Defaults to `./files`. |
+| `DATA_VOLUME` | Existing Docker volume name. A nonempty value takes precedence over `DATA_DIR`. |
 | `RUN_UID`, `RUN_GID` | Same non-root numeric user and group for both containers. Setup uses the invoking account. |
 | `MAX_UPLOAD_MIB` | Per-file upload limit. Defaults to 1,024 MiB. The service also reserves 256 MiB of free space. |
 | `AUTH_MODE` | `local`, `oidc` or `both`. Local is the default. |
 | `LOCAL_USERNAME` | The single local writer. Changing it also changes the personal library identity. |
+
+### Choose where files are stored
+
+Edit the two storage lines in `.env`. Choose one shared root for uploads, downloads and Smart Scan. Filebrowser always sees the selected storage at `/files` inside the web container.
+
+| Storage | `DATA_DIR` | `DATA_VOLUME` |
+| --- | --- | --- |
+| Default project folder | `./files` | Leave empty |
+| Host folder | `/srv/documents` | Leave empty |
+| Mounted drive or network share | `/mnt/share/documents` | Leave empty |
+| Existing Docker volume | Ignored | `filebrowser-data` |
+
+Relative paths start at the project directory. For a drive or share, mount it on the Docker host first. Select an existing subfolder that exists only on that drive so an absent mount cannot redirect writes to the host disk. Confirm the filesystem supports Linux atomic no-replace rename. For a [Docker volume](https://docs.docker.com/reference/compose-file/volumes/#external), use the exact name shown by `docker volume ls`. Compose requires the volume to exist and leaves ownership and contents intact.
+
+Grant `RUN_UID` and `RUN_GID` access to the chosen storage. The source must be writable for uploads and scanning. Keep application code, credentials, databases and system directories outside the shared root. All authorized accounts can browse it.
+
+Apply the change from the project directory. This signs out active sessions.
+
+```sh
+docker compose up -d --force-recreate --wait filebrowser
+```
+
+Switching storage does not move or delete files. Reapply the previous settings to return to the original files. Account settings, stars and recent activity stay in `private/auth/`. Library entries match by relative path, so a matching path in another root can inherit a star or history entry.
 
 ### OpenID Connect
 
@@ -78,8 +102,8 @@ Test provider sign-in, sign-out and permissions in a separate browser while `bot
 ## Operations and security
 
 - Use a dedicated local filesystem with Linux atomic no-replace rename support. Exclude nested bind mounts, untrusted external writers, system folders, service secrets and the Docker socket. The app rejects hidden names and links, and blocks cross-device traversal.
-- The app keeps deleted files in `DATA_DIR/.filebrowser-trash/<timestamp-random>/`. A host administrator can restore files to unused names or purge expired items. Deleted empty folders are removed immediately. Monitor space and set an appropriate retention policy. Use a separate volume with a quota for large workloads.
-- Back up `DATA_DIR` and `private/auth/` with the web service stopped for a consistent snapshot. Protect backups and TLS keys separately. Interrupted uploads can leave hidden scratch files. Inspect and clean those only with the service stopped.
+- The app keeps deleted files under `.filebrowser-trash/<timestamp-random>/` in the selected storage. A host administrator can restore files to unused names or purge expired items. Deleted empty folders are removed immediately. Monitor space and set an appropriate retention policy. Use a separate volume with a quota for large workloads.
+- Back up the selected folder or volume and `private/auth/` with the web service stopped for a consistent snapshot. Protect backups and TLS keys separately. Interrupted uploads can leave hidden scratch files. Inspect and clean those only with the service stopped.
 - Sessions expire after 30 idle minutes or eight hours. The current architecture uses a single web process and one scanner. It does not provide multi-tenant isolation or high availability.
 - Inspect `docker compose ps` and `docker compose logs filebrowser` for health and structured audit events. Identifiers and paths are hashed. Protect logs and prevent proxies from recording credentials, cookies or callback queries.
 - Treat uploaded content as untrusted. Smart Scan performs document processing. It provides no antivirus screening. Keep clients patched, scan downloads under your organization's policy and avoid exposing this service directly to the internet.

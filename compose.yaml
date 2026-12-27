@@ -35,6 +35,9 @@ services:
       timeout: 5s
   filebrowser:
     <<: *security
+    extends:
+      file: compose.storage.yaml
+      service: files${DATA_VOLUME:+-volume}
     build:
       context: .
       target: web
@@ -54,10 +57,6 @@ services:
     mem_limit: 768m
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777"]
     volumes:
-      - type: bind
-        source: ${DATA_DIR:-./files}
-        target: /files
-        bind: {create_host_path: false}
       - type: bind
         source: ./private/socket
         target: /run/scan
@@ -85,3 +84,8 @@ services:
       start_period: 12s
       start_interval: 2s
       timeout: 5s
+
+volumes:
+  workspace:
+    external: true
+    name: ${DATA_VOLUME:-}

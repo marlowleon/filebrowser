@@ -1,0 +1,14 @@
+# Only the selected mount is inherited by the web service in compose.yaml.
+services:
+  files:
+    volumes:
+      - type: bind
+        source: ${DATA_DIR:-./files}
+        target: /files
+        bind: {create_host_path: false}
+  files-volume:
+    volumes:
+      - type: volume
+        source: workspace
+        target: /files
+        volume: {nocopy: true}

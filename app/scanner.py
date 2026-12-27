@@ -4,6 +4,8 @@ import io
 import os
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from heapq import nlargest
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +22,7 @@ MAX_PDF_BYTES = 64 * 1024 * 1024
 _MAX_PIXELS = 24_000_000
 _EDGE = 3000
 _FULL_PAGE = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
+_EDGE_SAMPLES = np.linspace(0.05, 0.95, 64)
 
 # Don't let one scan exhaust a multi-core host.
 cv2.setNumThreads(1)
@@ -151,33 +154,155 @@ def _convex(points: np.ndarray) -> bool:
     return bool(np.all(x * np.roll(y, -1) - y * np.roll(x, -1) > 0.001))
 
 
+def _outlines(blur: np.ndarray) -> Iterator[np.ndarray]:
+    """Propose sheets from color edges, bright regions and local contrast."""
+    height, width = blur.shape[:2]
+    blue, green, red = cv2.split(blur)
+    minimum = cv2.min(cv2.min(blue, green), red)
+    _, bright = cv2.threshold(minimum, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    rim = cv2.subtract(minimum, cv2.blur(minimum, (31, 31)))
+    # A low threshold preserves edges against a pale desk. The second pass
+    # separates a high-contrast page from textured backgrounds.
+    masks = (
+        cv2.Canny(blur, 7, 18, L2gradient=True),
+        cv2.Canny(blur, 32, 90, L2gradient=True),
+        bright,
+        cv2.threshold(rim, 3, 255, cv2.THRESH_BINARY)[1],
+    )
+    seen: list[np.ndarray] = []
+    for mask in masks:
+        closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        contours, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in nlargest(10, contours, key=cv2.contourArea):
+            hull = cv2.convexHull(contour, clockwise=False)
+            if not 0.035 < cv2.contourArea(hull) / (width * height) < 0.97:
+                continue
+            perimeter = cv2.arcLength(hull, True)
+            for tolerance in (0.014, 0.032):
+                shape = cv2.approxPolyDP(hull, tolerance * perimeter, True)
+                if len(shape) <= 4:
+                    break
+            if len(shape) != 4:
+                continue
+            points = shape.reshape(4, 2).astype(np.float32)
+            points = np.roll(points, -int(points.sum(axis=1).argmin()), axis=0)
+            if any(np.abs(points - old).max() < 3 for old in seen):
+                continue
+            seen.append(points)
+            yield points
+
+
+def _strips(blur: np.ndarray, points: np.ndarray, distances: np.ndarray) -> np.ndarray:
+    """Sample 64 cross-sections along each edge. Positive offsets face inward."""
+    sides = np.roll(points, -1, axis=0) - points
+    normal = np.column_stack((-sides[:, 1], sides[:, 0]))
+    normal /= np.linalg.norm(sides, axis=1, keepdims=True)
+    edge = points[:, None] + sides[:, None] * _EDGE_SAMPLES[None, :, None]
+    coords = edge[:, :, None] + normal[:, None, None] * distances[:, None]
+    pixels = cv2.remap(
+        blur,
+        coords.reshape(-1, len(distances), 2).astype(np.float32),
+        None,
+        cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    return pixels.reshape(4, -1, len(distances), 3).astype(np.float32)
+
+
+def _fit_edges(blur: np.ndarray, points: np.ndarray) -> np.ndarray | None:
+    """Fit four straight lines to the actual color transitions, then intersect."""
+    sides = np.roll(points, -1, axis=0) - points
+    lengths = np.linalg.norm(sides, axis=1)
+    if lengths.min() < 35 or lengths.max() > lengths.min() * 8:
+        return None
+    radius = min(11, max(4, round(lengths.min() * 0.018)))
+    strips = _strips(blur, points, np.arange(-radius - 1, radius + 2))
+    gradient = np.abs(strips[:, :, 2:] - strips[:, :, :-2]).max(axis=3)
+    # Favor a nearby edge over a parallel printed rule.
+    weights = 1 - 0.45 * np.abs(np.arange(-radius, radius + 1)) / radius
+    peaks = (gradient * weights).argmax(axis=2)
+    offsets = peaks - radius
+    support = np.take_along_axis(gradient, peaks[:, :, None], axis=2)[:, :, 0] >= 4
+    # Robust initial slope from the two half-side medians. Reject isolated
+    # outliers before least squares so text, glare and fingers don't tilt a side.
+    t = _EDGE_SAMPLES
+    left, right = np.median(offsets.reshape(4, 2, -1), axis=2).T
+    trend = (left + right)[:, None] / 2 + (right - left)[:, None] * (t - 0.5) / 0.45
+    support &= np.abs(offsets - trend) < 2
+    if support.mean(axis=1).min() < 0.45 or support.mean() < 0.7:
+        return None
+    normal = np.column_stack((-sides[:, 1], sides[:, 0])) / lengths[:, None]
+    design = np.column_stack((np.ones_like(t), t))
+    for i, keep in enumerate(support):
+        base, slope = np.linalg.lstsq(design[keep], offsets[i, keep], rcond=None)[0]
+        points[i] += normal[i] * base
+        sides[i] += normal[i] * slope
+    normal = np.column_stack((-sides[:, 1], sides[:, 0]))
+    normal /= np.linalg.norm(sides, axis=1, keepdims=True)
+    matrix = np.stack((np.roll(normal, 1, axis=0), normal), axis=1)
+    if np.linalg.det(matrix).min() < 0.48:
+        return None
+    # Move just one detection pixel inside the transition to avoid desk slivers.
+    intercept = (points * normal).sum(axis=1) + 1
+    rhs = np.column_stack((np.roll(intercept, 1), intercept))
+    return np.linalg.solve(matrix, rhs[:, :, None])[:, :, 0]
+
+
+def _paper_score(blur: np.ndarray, points: np.ndarray) -> float:
+    # A printed border has strong edges, but the same paper on both sides.
+    # Compare both nearby and distant background samples to each margin.
+    distances = np.array(
+        [2, 4, 6, 10, 14, 18, -4, -6, -8, -12, -16, -20, -32, -40, -48]
+    )
+    samples = _strips(blur, points, distances)
+    bands = np.median(samples.reshape(4, -1, 5, 3, 3), axis=3)
+    inside = np.maximum(bands[:, :, 0], bands[:, :, 1])
+    steps = inside[:, :, None] - bands[:, :, 2:]
+    contrast = np.abs(steps).max(axis=3).min(axis=2)
+    consistent = (steps[:, :, :1] * steps[:, :, 1:]).sum(axis=3).min(axis=2)
+    boundary = (contrast >= 6) & (consistent > 0)
+    if boundary.mean() < 0.58 or boundary.mean(axis=1).min() < 0.2:
+        return 0
+    light = float(np.percentile(inside.min(axis=2), 65))
+    color = float(np.median(np.ptp(inside, axis=2)))
+    if light < 115 or color > 82:
+        return 0
+
+    # Small printed strokes in the rectified interior favor a receipt over a
+    # larger, blank rectangle. Do not require ink on a blank sheet.
+    target = np.asarray(_FULL_PAGE, dtype=np.float32) * 191
+    matrix = cv2.getPerspectiveTransform(points, target)
+    patch = cv2.warpPerspective(blur, matrix, (192, 192))[8:-8, 8:-8]
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    paper = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    ink = (cv2.subtract(paper, gray) > 32).mean()
+    if np.median(paper) < 110 or ink > 0.4:
+        return 0
+    # Without print, require bright paper rather than a gray inset or desk mat.
+    if ink < 0.005 and (light < 165 or np.median(steps[:, :, -1]) < -12):
+        return 0
+    return float(boundary.mean() + (light - color) / 180 + min(ink * 12, 0.55))
+
+
 def detect(data: bytes) -> list[list[float]]:
-    """Find the largest plausible paper outline, clockwise from the top left."""
-    gray = cv2.cvtColor(_load(data, 1000), cv2.COLOR_BGR2GRAY)
-    height, width = gray.shape
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(blur, 35, 105)
-    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-    _, paper = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-    best_area = 0.16 * width * height
+    """Return the best supported page outline, clockwise from the top left."""
+    blur = cv2.GaussianBlur(_load(data, 1024), (5, 5), 1)
+    height, width = blur.shape[:2]
+    best_score = 0.0
     best = [list(p) for p in _FULL_PAGE]
-    for mask in (closed, paper):
-        contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-        for contour in contours:
-            area = cv2.contourArea(contour)
-            if area <= best_area or area > 0.98 * width * height:
-                continue
-            shape = cv2.approxPolyDP(contour, 0.02 * cv2.arcLength(contour, True), True)
-            if len(shape) != 4 or not cv2.isContourConvex(shape):
-                continue
-            points = shape.reshape(4, 2)
-            if cv2.contourArea(shape, oriented=True) < 0:
-                points = points[::-1]
-            first = int(points.sum(axis=1).argmin())
-            corners = np.roll(points, -first, axis=0) / [width - 1, height - 1]
-            if _convex(corners):
-                best = corners.tolist()
-                best_area = area
+    for shape in _outlines(blur):
+        points = _fit_edges(blur, shape.copy())
+        if points is None:
+            continue
+        if np.linalg.norm(np.roll(points, -1, axis=0) - points, axis=1).min() < 32:
+            continue
+        corners = points / [width - 1, height - 1]
+        if np.any(corners < 0) or np.any(corners > 1) or not _convex(corners):
+            continue
+        score = _paper_score(blur, points)
+        if score > best_score:
+            best = corners.tolist()
+            best_score = score
     return best
 
 

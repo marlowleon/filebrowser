@@ -33,6 +33,19 @@ def example(text: str) -> bytes:
     return encode(page)
 
 
+def project(scene: np.ndarray, page: np.ndarray, corners: np.ndarray) -> None:
+    h, w = page.shape[:2]
+    original = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], np.float32)
+    transform = cv2.getPerspectiveTransform(original, corners)
+    cv2.warpPerspective(
+        page,
+        transform,
+        scene.shape[1::-1],
+        dst=scene,
+        borderMode=cv2.BORDER_TRANSPARENT,
+    )
+
+
 class ScanTests(unittest.TestCase):
     def test_detect_and_flatten_document(self):
         scene = np.zeros((801, 1001, 3), np.uint8)
@@ -47,6 +60,63 @@ class ScanTests(unittest.TestCase):
                 self.assertAlmostEqual(result.shape[0], 621, delta=5)
                 self.assertAlmostEqual(result.shape[1], 692, delta=5)
                 self.assertGreater(result[10:-10, 10:-10].mean(), 200)
+
+    def test_small_receipt_on_large_desk_mat_in_shadow(self):
+        scene = np.full((860, 1100, 3), (52, 74, 92), np.uint8)
+        cv2.rectangle(scene, (38, 47), (1030, 800), (180, 180, 180), -1)
+        cv2.rectangle(scene, (116, 106), (476, 484), (70, 64, 56), -1)
+        receipt = np.full((600, 160, 3), 247, np.uint8)
+        for row in range(50, 560, 29):
+            cv2.putText(receipt, "Item       4.25", (14, row), 0, 0.5, (36,) * 3)
+        corners = np.array([[641, 100], [780, 134], [700, 724], [527, 704]], np.float32)
+        project(scene, receipt, corners)
+        y, x = np.ogrid[:860, :1100]
+        light = np.clip((x + y - 720) / 400, 0.6, 1.0)
+        photo = encode((scene * light[:, :, None]).astype(np.uint8))
+        result = np.array(scanner.detect(photo)) * [1099, 859]
+        np.testing.assert_allclose(result, corners, atol=4)
+
+    def test_low_contrast_and_same_luminance_desks(self):
+        corners = np.array([[270, 80], [731, 128], [695, 732], [155, 694]], np.float32)
+        page = np.full((640, 460, 3), 239, np.uint8)
+        cv2.putText(page, "Report", (60, 80), 0, 1.4, (40,) * 3, 2)
+        for desk in [(226, 228, 230), (177, 245, 251)]:
+            with self.subTest(desk=desk):
+                scene = np.full((800, 1000, 3), desk, np.uint8)
+                project(scene, page, corners)
+                result = np.array(scanner.detect(encode(scene))) * [999, 799]
+                np.testing.assert_allclose(result, corners, atol=4)
+
+    def test_deskew_preserves_margin_marks_and_excludes_desk(self):
+        scene = np.full((1200, 1600, 3), (30, 45, 60), np.uint8)
+        page = np.full((920, 820, 3), 240, np.uint8)
+        cv2.rectangle(page, (35, 42), (784, 877), (30,) * 3, 5)
+        cv2.line(page, (10, 14), (809, 14), (25, 25, 220), 4)
+        corners = np.array(
+            [[470, 170], [1140, 110], [1310, 1050], [360, 920]], np.float32
+        )
+        project(scene, page, corners)
+        photo = encode(scene)
+        result = scanner.detect(photo)
+        np.testing.assert_allclose(np.array(result) * [1599, 1199], corners, atol=5)
+        page = decode(scanner.render(photo, result, 0, "original"))
+        rim = np.concatenate(
+            (page[[0, -1]].reshape(-1, 3), page[:, [0, -1]].reshape(-1, 3))
+        )
+        self.assertGreater((rim.mean(axis=1) > 190).mean(), 0.98)
+        red = (page[:, :, 2] > 150) & (page[:, :, 0] < 100)
+        self.assertGreater(red.any(axis=0).mean(), 0.96)
+        self.assertLessEqual(np.ptp(np.where(red)[0]), 9)
+
+    def test_full_frame_printed_border_and_empty_desk_fallback(self):
+        for thickness in (2, 5, 24):
+            with self.subTest(thickness=thickness):
+                page = decode(example("Report"))
+                cv2.rectangle(page, (60, 50), (1140, 750), (35,) * 3, thickness)
+                self.assertEqual(scanner.detect(encode(page)), FULL)
+        desk = np.full((620, 860, 3), (50, 75, 94), np.uint8)
+        cv2.rectangle(desk, (47, 33), (780, 560), (136, 130, 120), -1)
+        self.assertEqual(scanner.detect(encode(desk)), FULL)
 
     def test_blank_page_fallback_and_manual_crop(self):
         image = np.full((240, 400, 3), 220, np.uint8)

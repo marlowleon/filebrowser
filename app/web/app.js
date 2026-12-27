@@ -102,6 +102,7 @@ const multiple = () => user.locations.length > 1;
 const locationLabel = () => (multiple() || drive.id !== "local" ? drive.label : "");
 const writable = (scope) => !!(scope?.writable && user.write);
 const canWrite = (scope = drive) => scope === drive && ready && writable(scope);
+const canScan = (scope = drive) => scope === drive && ready && user.locations.some(writable);
 function locationURL(url, scope) {
   if (!scope?.id) throw new Error("Choose a storage location.");
   return url + (url.includes("?") ? "&" : "?") + new URLSearchParams({ location: scope.id });
@@ -195,14 +196,15 @@ function showLocation() {
   $("locationReadOnly").hidden = writable(drive);
 }
 
-function chooseLocation() {
-  const { dialog, content, foot } = modal("Choose location", "locationDialog");
+function pickLocation(locations, currentId, title) {
+  const { dialog, content, foot } = modal(title, "locationDialog");
+  let chosen = null;
   foot.remove();
   const list = el("div", "locationChoices");
   list.setAttribute("role", "group");
   list.setAttribute("aria-label", "Storage locations");
   const search = el("input");
-  if (user.locations.length > 6) {
+  if (locations.length > 6) {
     const field = el("label", "search");
     search.type = "search";
     search.autocomplete = "off";
@@ -216,15 +218,12 @@ function chooseLocation() {
   function filter() {
     const text = search.value.trim().toLocaleLowerCase();
     list.replaceChildren();
-    for (const item of user.locations) {
+    for (const item of locations) {
       if (!item.label.toLocaleLowerCase().includes(text)) continue;
-      const selected = drive.id === item.id;
+      const selected = currentId === item.id;
       const choice = button("", "", () => {
+        chosen = item;
         dialog.close();
-        sidebar(false);
-        if (!selected) navigate("files", "", true, item.id);
-        else if (!ready) load();
-        $("currentLocation").focus({ preventScroll: true });
       });
       choice.dataset.location = item.id;
       choice.setAttribute("aria-pressed", String(selected));
@@ -256,6 +255,15 @@ function chooseLocation() {
   filter();
   dialog.showModal();
   (search.isConnected ? search : list.querySelector('[aria-pressed="true"]'))?.focus();
+  return new Promise((resolve) => (dialog.onclose = () => resolve(chosen)));
+}
+async function chooseLocation() {
+  const item = await pickLocation(user.locations, drive.id, "Choose location");
+  if (!item) return;
+  sidebar(false);
+  if (drive.id !== item.id) navigate("files", "", true, item.id);
+  else if (!ready) load();
+  $("currentLocation").focus({ preventScroll: true });
 }
 $("locationPicker").onclick = $("currentLocation").onclick = chooseLocation;
 
@@ -312,19 +320,24 @@ function edit(title, fields, submit, action, message = "") {
   inputs[0]?.select();
   return dialog;
 }
-function newFolder(folder = path, after = load, scope = drive) {
-  if (!canWrite(scope)) return;
+function newFolder(folder = path, after = load, scope = drive, available = () => canWrite(scope)) {
+  if (!writable(scope) || !available()) return;
   return edit("New folder", [["Folder name"]], "Create", async (name) => {
-    await mutate("mkdir", { path: join(folder, name) }, scope);
-    if (scope !== drive) return;
+    if (!available()) throw new Error("This location is no longer available.");
+    await post("mkdir", { path: join(folder, name) }, scope);
+    if (!available()) return;
     toast("Folder created");
     await after();
   });
 }
 
 function chooseFolder(start, scope = drive, validateGrant = null) {
-  if (validateGrant ? !user.admin || scope.id !== "local" : !canWrite(scope))
-    return Promise.resolve(null);
+  const available = validateGrant ? () => user.admin && scope.id === "local" : () => canWrite(scope);
+  return folderPicker(start, scope, available, validateGrant);
+}
+
+function folderPicker(start, scope, available, validateGrant = null) {
+  if (!available()) return Promise.resolve(null);
   const { dialog, content, foot, error } = modal(validateGrant ? "Choose local folder" : "Choose a folder");
   let here = start,
     selected = null,
@@ -336,6 +349,7 @@ function chooseFolder(start, scope = drive, validateGrant = null) {
     "Choose folder",
     "check",
     () => {
+      if (!available()) return;
       selected = here;
       dialog.close();
     },
@@ -344,7 +358,7 @@ function chooseFolder(start, scope = drive, validateGrant = null) {
   const create = button(
     "New folder",
     "folder-plus",
-    () => newFolder(here, () => browse(here), scope),
+    () => newFolder(here, () => browse(here), scope, () => dialog.open && available()),
     "",
   );
   foot.append(validateGrant ? button("Cancel", "", () => dialog.close(), "") : create, accept);
@@ -356,13 +370,13 @@ function chooseFolder(start, scope = drive, validateGrant = null) {
     create.disabled = accept.disabled = true;
     error.textContent = "";
     hint.textContent = "";
-    const root = validateGrant ? scope.label : locationLabel() || "All files";
+    const root = scope.label;
     folderName.textContent = folder ? root + " / " + folder.split("/").join(" / ") : root;
     if (folder)
       list.append(button("Up one level", "arrow-left", () => browse(parent(folder)), "plain pick"));
     try {
       const data = await getFiles({ path: folder }, scope);
-      if (id !== ticket || (!validateGrant && scope !== drive)) return;
+      if (id !== ticket || !dialog.open || !available()) return;
       const folders = data.entries.filter((f) => f.kind === "folder");
       for (const item of folders) {
         const row = button("", "folder", () => browse(item.path), "plain pick");
@@ -380,28 +394,37 @@ function chooseFolder(start, scope = drive, validateGrant = null) {
       if (id === ticket) error.textContent = e.message;
     }
   }
-  browse(start);
   dialog.showModal();
+  browse(start);
   return new Promise((resolve) => (dialog.onclose = () => resolve(selected)));
 }
 
-function scan(initial, scope = drive) {
-  if (!canWrite(scope)) return;
+async function scan(initial, scope = drive) {
+  if (!canScan(scope)) return;
+  // The scan's destination is independent of the browser and its history.
+  const targets = user.locations.filter(writable);
+  const pick = (current) => pickLocation(targets, current?.id, "Choose where to save");
+  const available = (target) => scope === drive && targets.includes(target) && writable(target);
+  // Never silently send a scan from a read-only view to another location.
+  const target = targets.find((item) => item.id === scope.id) || (await pick());
+  if (!available(target)) return;
   return startScan({
-    path,
-    locationLabel: locationLabel(),
-    api: (url, options) => {
-      if (!canWrite(scope)) throw new Error("Reopen Smart Scan from the original location.");
-      return api(locationURL(url, scope), options);
+    path: target.id === scope.id ? path : "",
+    target,
+    chooseLocation: targets.length > 1 ? pick : null,
+    api: (url, options, destination) => {
+      if (!available(destination)) throw new Error("Choose a writable scan location.");
+      return api(locationURL(url, destination), options);
     },
-    chooseFolder: (start) => chooseFolder(start, scope),
+    chooseFolder: (start, destination) =>
+      folderPicker(start, destination, () => available(destination)),
     icon,
+    locationIcon,
     initial,
-    done: async (saved) => {
+    done: async (saved, destination) => {
       if (scope !== drive) return;
-      await navigate("files", parent(saved));
-      if (scope !== drive) return;
-      toast("Saved " + saved.split("/").pop());
+      await navigate("files", parent(saved), true, destination.id);
+      toast("Saved to " + destination.label + " / " + saved);
     },
   });
 }
@@ -456,7 +479,7 @@ async function preview(file) {
       img.alt = file.name;
       img.src = address;
       content.prepend(img);
-      if (canWrite(scope))
+      if (canScan(scope))
         foot.prepend(
           button(
             "Smart Scan",
@@ -504,7 +527,7 @@ function fileMenu(anchor, f) {
         link.click();
       },
     ],
-    canWrite(scope) &&
+    canScan(scope) &&
       !folder &&
       picture(f) && ["Smart Scan", "scan-line", async () => scan(await getImage(f), scope)],
     [f.starred ? "Remove star" : "Add star", "star", () => star(f)],
@@ -694,7 +717,7 @@ function render() {
     );
     empty.append(details);
   }
-  if (!query && section === "scans" && canWrite())
+  if (!query && section === "scans" && canScan())
     empty.append(button("Start scan", "scan-line", () => scan(), "primary"));
   $("items").append(empty);
 }
@@ -742,7 +765,8 @@ function setUsage(usage) {
 
 function updateActions() {
   $("workspace").classList.toggle("readonly", !canWrite());
-  $("banner").hidden = !!(section !== "files" || query || path || !canWrite());
+  $("sideScan").hidden = !canScan();
+  $("banner").hidden = !!(section !== "files" || query || path || !canScan());
 }
 
 function loadError(message) {

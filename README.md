@@ -63,12 +63,12 @@ If a deployment explicitly marks any share `local_only`, OpenID administrators c
 
 ## Smart Scan
 
-Choose a writable location, then choose **Start scan**. Take a photo, import JPEG, PNG or WebP images, or open an existing image and choose **Smart Scan**. Camera access requires a supported browser, a trusted secure origin and camera permission. File import is also available on mobile.
+Choose **Start scan**. If you're browsing a read-only location, choose a writable destination first. Smart Scan is available when you have at least one location with edit access. Take a photo, import JPEG, PNG or WebP images, or open an existing image and choose **Smart Scan**. Camera access requires a supported browser, a trusted secure origin and camera permission. File import is also available on mobile.
 
-1. Check the automatic crop. Under **Crop**, drag any corner or use the arrow keys. Reset to the full image if edge detection misses part of a page.
+1. Keep all four paper corners in view. Smart Scan detects the page, crops away the background and corrects perspective. Check the preview. If edges are unclear, it keeps the full photo. Under **Crop**, drag the corners or use the arrow keys to adjust. **Auto** restores detected edges and **Use full photo** resets the crop.
 2. Rotate, adjust the filter, add or reorder pages, and review the preview.
-3. Enter a name. Use **Save to** to browse or create a destination folder. The initial destination is the current folder.
-4. Save a multipage PDF with optional English text recognition, or a single JPEG. The original file remains unchanged. The service refuses to overwrite an existing name.
+3. **Save to** shows the current destination. Select it to search your writable shared drives and local locations. Use **Folder** to browse or create a folder. You start in the current folder when it is writable. Changing drives resets the folder to the root of the selected location.
+4. Enter a name. Save a multipage PDF with optional English text recognition, or a single JPEG. The original file remains unchanged. The service refuses to overwrite an existing name. If a drive is unavailable, keep the scan open and choose another destination to retry.
 
 The worker uses OpenCV for perspective correction and Tesseract for searchable PDFs. OCR adds a text layer to the PDF, while the workspace search matches file names. Check important values against the original. Input limits are 12 pages, 16 MiB and 24 megapixels per image, 64 MiB in total. Output images are scaled to at most 3,000 pixels per side. One scan operation runs at a time. The worker has no network, credentials or access to the files volume. Image processing runs on the server.
 
@@ -127,7 +127,7 @@ FILE_LOCATIONS='[{"id":"team","label":"Team","filesystem":"cifs","source":"//nas
 - For shares you want to assign individually, add `"require_grant":true` to each entry. Administrators can access these shares and assign them to managed local and OpenID users. Global OpenID roles cannot access them. Use `"local_only":true` to exclude all OpenID accounts, including those with previous assignments. Regular managed accounts always require a grant.
 - For a network share, specify both `filesystem` (`cifs`, `smb3`, `nfs` or `nfs4`) and the exact `source` as mounted. Check with `findmnt --mountpoint /srv/filebrowser-shares/team -o FSTYPE,SOURCE`. These checks prevent writes into a missing mount's local directory or a different export. Leaving both fields out allows ordinary directories.
 - The web container receives the parent directory at `/shares` with one-way mount propagation (`rslave`). Use a host filesystem with shared propagation so newly mounted shares reach the running service. Keep host credentials, app state and unrelated mounts outside this directory. The scanner has no access to it.
-- After sign-in, choose **Local files** above the file list or use **Location** in the sidebar. Choose a share before uploading or scanning. **Save to** chooses a folder within that location. Moves, search, stars and history stay within one location. If a share is unavailable, choose **Retry** after restoring the host mount, or switch back to **Local files**.
+- After sign-in, choose **Local files** above the file list or use **Location** in the sidebar. Choose a share before uploading. In Smart Scan, use **Save to** to switch locations and **Folder** to choose a destination within that location. Moves, search, stars and history stay within one location. If a share is unavailable, choose **Retry** after restoring the host mount, or switch back to **Local files**.
 
 ### OpenID Connect
 

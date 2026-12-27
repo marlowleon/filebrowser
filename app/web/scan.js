@@ -5,6 +5,8 @@ const fullPage = () => [
   [1, 1],
   [0, 1],
 ];
+const isFullPage = (corners) =>
+  fullPage().every(([x, y], i) => corners[i][0] === x && corners[i][1] === y);
 
 function defaultName() {
   const now = new Date();
@@ -33,7 +35,7 @@ function markup(icon) {
             <span></span><i></i><b></b>
           </div>
           <strong>Add your first page</strong>
-          <p>Drop photos here or choose them from your device.</p>
+          <p>Keep all four corners in view. Smart Scan will crop and straighten the paper.</p>
           <div class="scan-actions">
             <button class="primary" data-tool="choose" autofocus>${icon("images")}Choose photos</button>
             <button data-tool="camera">${icon("camera")}Take photo</button>
@@ -41,16 +43,19 @@ function markup(icon) {
           <small>JPEG, PNG or WebP · Up to 16 MiB per photo</small>
         </div>
         <div class="scan-editor" hidden>
-          <div class="scan-toolbar">
-            <div class="scan-segment">
-              ${tool("preview", "Preview", "eye", "Preview")}
-              ${tool("crop", "Adjust crop", "crop", "Crop")}
+          <div>
+            <div class="scan-toolbar">
+              <div class="scan-segment">
+                ${tool("preview", "Preview", "eye", "Preview")}
+                ${tool("crop", "Adjust crop", "crop", "Crop")}
+              </div>
+              <div class="scan-edit-actions">
+                ${tool("rotate", "Rotate clockwise", "rotate-cw", "Rotate")}
+                ${tool("auto", "Restore detected edges", "scan", "Auto")}
+                ${tool("reset", "Use full photo", "maximize")}
+              </div>
             </div>
-            <div class="scan-edit-actions">
-              ${tool("rotate", "Rotate clockwise", "rotate-cw", "Rotate")}
-              ${tool("auto", "Auto-detect edges", "scan", "Auto")}
-              ${tool("reset", "Use full photo", "maximize")}
-            </div>
+            <p class="scan-crop-note" role="status" hidden>Paper edges unclear. Use Crop to adjust the corners.</p>
           </div>
           <div class="scan-stage">
             <div class="scan-frame">
@@ -93,14 +98,20 @@ function markup(icon) {
       </section>
       <section class="scan-options" aria-label="Export options">
         <div>
-          <label for="scan-name">File name</label>
-          <div class="scan-filename"><input id="scan-name" autocomplete="off" maxlength="251"><span>.pdf</span></div>
+          <span id="scan-location-label">Save to</span>
+          <button class="scan-choice" data-tool="location" aria-haspopup="dialog" aria-labelledby="scan-location-label scan-location">
+            ${icon("hard-drive")}<bdi id="scan-location"></bdi>${icon("chevrons-up-down")}
+          </button>
         </div>
         <div>
-          <span id="scan-destination">Save to</span>
-          <button data-tool="destination" aria-labelledby="scan-destination scan-folder">
-            ${icon("folder")}<span id="scan-folder"></span>${icon("chevron-right")}
+          <span id="scan-destination">Folder</span>
+          <button class="scan-choice" data-tool="destination" aria-haspopup="dialog" aria-labelledby="scan-destination scan-folder">
+            ${icon("folder")}<bdi id="scan-folder"></bdi>${icon("chevron-right")}
           </button>
+        </div>
+        <div>
+          <label for="scan-name">File name</label>
+          <div class="scan-filename"><input id="scan-name" autocomplete="off" maxlength="251"><span>.pdf</span></div>
         </div>
         <div>
           <span id="scan-format">File format</span>
@@ -126,15 +137,17 @@ function markup(icon) {
     </div>`;
 }
 
-export async function startScan({ path, api, chooseFolder, done, icon, initial, locationLabel }) {
+export async function startScan({
+  path, target, api, chooseLocation, chooseFolder, done, icon, locationIcon, initial,
+}) {
   const dialog = document.createElement("dialog");
   dialog.className = "scan-dialog";
   dialog.setAttribute("aria-labelledby", "scan-title");
   dialog.innerHTML = markup(icon);
   document.body.append(dialog);
   const $ = (selector) => dialog.querySelector(selector);
-  if (locationLabel) $("#scan-destination").textContent = "Save to · " + locationLabel;
   const tool = (id) => $(`[data-tool="${id}"]`);
+  tool("location").disabled = !chooseLocation;
   const frame = $(".scan-frame");
   const overlay = $(".scan-overlay");
   const image = $(".scan-frame img");
@@ -230,8 +243,11 @@ export async function startScan({ path, api, chooseFolder, done, icon, initial, 
     $(".scan-multipage").hidden = pages.length < 2;
     $(".scan-ocr").hidden = !pdf;
     $(".scan-filename span").textContent = pdf ? ".pdf" : ".jpg";
-    $("#scan-folder").textContent = folder || "All files";
-    tool("destination").title = folder || "All files";
+    tool("location").querySelector("use").setAttribute("href", "/web/icons.svg#" + locationIcon(target));
+    $("#scan-location").textContent = target.label;
+    tool("location").title = target.label;
+    $("#scan-folder").textContent = folder || "Root folder";
+    tool("destination").title = target.label + (folder ? " / " + folder : "");
     tool("save").querySelector("span").textContent = pdf ? "Save PDF" : "Save JPEG";
     tool("save").disabled = !pages.length || !!stream || busy;
     tool("close").disabled = tool("cancel").disabled = saving;
@@ -258,6 +274,9 @@ export async function startScan({ path, api, chooseFolder, done, icon, initial, 
     tool("preview").setAttribute("aria-pressed", !cropping);
     tool("rotate").hidden = cropping;
     tool("auto").hidden = tool("reset").hidden = !cropping;
+    const fallback = isFullPage(page.detected);
+    tool("auto").disabled = fallback;
+    $(".scan-crop-note").hidden = cropping || !fallback || !isFullPage(page.corners);
     $(".scan-filters").hidden = cropping;
     $(".scan-tools span").hidden = !cropping;
     dialog.querySelectorAll("[data-mode]").forEach((button) => {
@@ -382,11 +401,11 @@ export async function startScan({ path, api, chooseFolder, done, icon, initial, 
 
   const options = (page) => ({ corners: page.corners, rotation: page.rotation, mode: page.mode });
   const post = (action, body, settings = {}) =>
-    api("/api/scan/" + action, {
-      method: "POST",
-      body,
-      headers: { "X-Scan-Options": JSON.stringify(settings) },
-    });
+    api(
+      "/api/scan/" + action,
+      { method: "POST", body, headers: { "X-Scan-Options": JSON.stringify(settings) } },
+      target,
+    );
 
   async function showPreview() {
     const page = current();
@@ -544,10 +563,21 @@ export async function startScan({ path, api, chooseFolder, done, icon, initial, 
     format = "jpeg";
     updateExport();
   };
+  tool("location").onclick = async () => {
+    const next = await chooseLocation(target);
+    if (!dialog.open || !next || next.id === target.id) return;
+    target = next;
+    folder = "";
+    warn();
+    updateExport();
+  };
   tool("destination").onclick = async () => {
     try {
-      const selection = await chooseFolder(folder);
-      if (selection != null) folder = selection;
+      const selection = await chooseFolder(folder, target);
+      if (selection != null) {
+        folder = selection;
+        warn();
+      }
       updateExport();
     } catch (error) {
       warn(error.message);
@@ -576,7 +606,7 @@ export async function startScan({ path, api, chooseFolder, done, icon, initial, 
         );
         await post(format + "?" + new URLSearchParams({ path: savedPath }), body, settings);
         dialog.close();
-        await done(savedPath);
+        await done(savedPath, target);
       },
       true,
     );

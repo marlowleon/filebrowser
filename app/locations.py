@@ -7,7 +7,10 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .auth import Session
+from fastapi import HTTPException
+
+from .accounts import Grant
+from .auth import Session, digest
 from .library import Library
 from .storage import Storage, StorageError
 
@@ -60,15 +63,10 @@ class Location:
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _library: Library | None = field(default=None, init=False)
 
-    def available_to(self, session: Session) -> bool:
-        return session.local or not self.local_only
-
-    def profile(self, session: Session) -> dict:
-        return {
-            "id": self.id,
-            "label": self.label,
-            "writable": self.writable and session.write,
-        }
+    @property
+    def export(self) -> str:
+        # A managed user's grant must not follow an ID to a different export.
+        return digest(json.dumps([self.id, self.filesystem, self.source]))
 
     def open(self) -> Library:
         # Open remote roots lazily. A disconnected share cannot block sign-in or
@@ -145,3 +143,123 @@ def locations(root: Path, state: Path, shares: Path) -> dict[str, Location]:
             source,
         )
     return result
+
+
+@dataclass(frozen=True)
+class Access:
+    """A view of one location, optionally rooted at an assigned local folder."""
+
+    location: Location
+    grant: Grant | None = None
+
+    @property
+    def id(self) -> str:
+        if self.grant and self.grant.path:
+            # Longer than any configured share ID. Membership, not the ID,
+            # authorizes the request.
+            return "folder-" + digest(self.grant.path)
+        return self.location.id
+
+    @property
+    def writable(self) -> bool:
+        return self.location.writable and (not self.grant or self.grant.writable)
+
+    def profile(self, session: Session) -> dict:
+        profile = {
+            "id": self.id,
+            "label": self.location.label,
+            "writable": self.writable and session.write,
+        }
+        if self.grant and self.grant.path:
+            profile.update(label=self.grant.path, kind="folder")
+        return profile
+
+    def open(self) -> Library:
+        library = self.location.open()
+        if self.grant:
+            if self.grant.path:
+                return library.subfolder(self.grant.path, self.grant.identity)
+            if (
+                not self.location.source
+                and library.storage.identity != self.grant.identity
+            ):
+                raise StorageError(
+                    403, "Share access has changed. Contact your administrator."
+                )
+        return library
+
+
+def accessible(roots: dict[str, Location], session: Session) -> dict[str, Access]:
+    if session.admin:
+        return {key: Access(root) for key, root in roots.items()}
+    if not session.local:
+        # Existing OpenID roles are configured separately in the environment.
+        return {key: Access(root) for key, root in roots.items() if not root.local_only}
+    result = {}
+    for grant in session.grants:
+        root = roots.get(grant.location)
+        if not root or (root.id == "local") != bool(grant.path):
+            continue
+        if root.source and grant.identity != root.export:
+            continue
+        entry = Access(root, grant)
+        result[entry.id] = entry
+    return result
+
+
+def validate_grants(
+    entries: object, roots: dict[str, Location], previous: tuple[Grant, ...]
+) -> tuple[Grant, ...]:
+    """Validate a complete replacement without silently rebinding existing grants."""
+    if not isinstance(entries, list) or len(entries) > 256:
+        raise HTTPException(400, "Choose up to 256 shares and folders.")
+    current = {(g.location, g.path): g for g in previous}
+    grants: list[Grant] = []
+    for item in entries:
+        if not isinstance(item, dict) or item.keys() != {
+            "location",
+            "path",
+            "writable",
+        }:
+            raise HTTPException(400, "Invalid access settings.")
+        key, path, writable = item["location"], item["path"], item["writable"]
+        if (
+            not isinstance(key, str)
+            or not isinstance(path, str)
+            or type(writable) is not bool
+        ):
+            raise HTTPException(400, "Invalid access settings.")
+        if any(
+            g.location == key
+            and (
+                path == g.path
+                or path.startswith(g.path + "/")
+                or g.path.startswith(path + "/")
+            )
+            for g in grants
+        ):
+            raise HTTPException(
+                400, "Choose each share once and avoid overlapping folders."
+            )
+        old = current.get((key, path))
+        # Password resets and account suspension must still work if a share
+        # disappears or its configuration is tightened. Never refresh a binding
+        # merely because an administrator saved another account field.
+        if old and old.writable == writable:
+            grants.append(old)
+            continue
+        root = roots.get(key)
+        if not root or (key == "local") != bool(path):
+            raise HTTPException(400, "Choose a local subfolder or a whole share.")
+        if writable and not root.writable:
+            raise HTTPException(400, "This share is read only.")
+        if old:
+            identity = old.identity
+        elif path:
+            identity = root.open().storage.subfolder(path).identity
+        elif root.source:
+            identity = root.export
+        else:
+            identity = root.open().storage.identity
+        grants.append(Grant(key, path, writable, identity))
+    return tuple(grants)

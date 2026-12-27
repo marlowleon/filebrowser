@@ -5,7 +5,7 @@ A self-hosted browser for local files and mounted network shares. The web app se
 - Browse folders, search names recursively, upload by drag and drop, download, rename, move, create folders and delete files or empty folders.
 - Preview common images and small text files. Download other formats, including PDFs, as attachments.
 - Switch locations and search each one independently. Each location has its own stars, recent activity and scan history for each account.
-- Use a local administrator, OpenID Connect with reader and writer roles, or both.
+- Manage local accounts and give each one read or edit access to selected shares and folders. OpenID Connect roles can run alongside local accounts.
 - Switch between light, dark and device themes at sign-in or under **Theme** in the sidebar. The default follows your device. Your choice is saved in this browser.
 
 ## Start with local login
@@ -29,6 +29,27 @@ Setup creates an untracked `.env`, the `private/` directory and a dedicated `fil
 ```sh
 openssl x509 -in private/tls/cert.pem -noout -fingerprint -sha256 -dates
 ```
+
+## Give someone access
+
+Sign in as the administrator configured by `LOCAL_USERNAME`. Open **Users** in the sidebar or account menu, then choose **Add user**. This screen is available in `local` and `both` modes. Only the original administrator can manage accounts.
+
+1. Choose a username and a unique password of 15–512 characters. Share the password privately. Users can change their own password from the account menu.
+2. Under **Local folders**, choose **Add folder**, browse into the folder, then choose **Choose folder**. The user sees that folder as a starting location and can browse all its descendants. You can grant several separate folders. A folder and its parent cannot both be assigned to the same user.
+3. Under **Network shares**, search for a share and choose its access level. The grant applies to the whole share. Leave other shares at **No access**.
+4. Choose **Create user**. A user without any grants can sign in and change their password, but has no files to browse. Clear **Enabled** to prevent sign-in.
+
+| Permission | What the user can do |
+| --- | --- |
+| No access | The location is hidden and requests for it are denied. |
+| Read only | Browse, search, preview, download and manage personal stars. |
+| Read and edit | Also create folders, upload, save scans, move, rename and delete within that location. The host and file server still enforce their own permissions. |
+
+Use **Edit** to change access. Remove a local folder with the **×** control or set a share to **No access**. Saving changes, resetting a password, disabling or deleting an account ends that user's sessions. Deleting an account leaves files in place. Recreating the username gives the new account its own identity and history.
+
+The app stores local account records, Argon2id password hashes and access assignments in `private/auth/accounts.db`. Keep this directory private and back it up with the other authentication files. A local folder grant checks its path and filesystem identity on access. If you move or replace the folder, remove the old grant, save the change, then grant the intended folder. Revoke grants before changing storage or reusing a share ID. Filesystems without creation timestamps rely on device and inode checks, which can be reused.
+
+OpenID Connect accounts keep their separate environment-defined roles. An OpenID display name matching the administrator or another local username confers no local account permissions.
 
 ## Smart Scan
 
@@ -56,7 +77,7 @@ Edit `.env`, then apply changes with `docker compose up -d --force-recreate --wa
 | `RUN_UID`, `RUN_GID` | Same non-root numeric user and group for both containers. Setup uses the invoking account. |
 | `MAX_UPLOAD_MIB` | Per-file upload limit. Defaults to 1,024 MiB. The service also reserves 256 MiB of free space. |
 | `AUTH_MODE` | `local`, `oidc` or `both`. Local is the default. |
-| `LOCAL_USERNAME` | The single local writer. Changing it also changes the personal library identity. |
+| `LOCAL_USERNAME` | The local administrator. Reserve a unique name for this account. Changing it also changes its personal library identity. |
 
 ### Choose where files are stored
 
@@ -71,7 +92,7 @@ Set `DATA_DIR` or `DATA_VOLUME` in `.env` to choose the primary storage for uplo
 
 Relative paths start at the project directory. For a drive or share, mount it on the Docker host first. Select an existing subfolder that exists only on that drive so an absent mount cannot redirect writes to the host disk. Confirm the filesystem supports Linux atomic no-replace rename. For a [Docker volume](https://docs.docker.com/reference/compose-file/volumes/#external), use the exact name shown by `docker volume ls`. Compose requires the volume to exist and leaves ownership and contents intact.
 
-Grant `RUN_UID` and `RUN_GID` access to the chosen storage. The source must be writable for uploads and scanning. Keep application code, credentials, databases and system directories outside the shared root. All authorized accounts can browse it.
+Grant `RUN_UID` and `RUN_GID` access to the chosen storage. The source must be writable for uploads and scanning. Keep application code, credentials, databases and system directories outside the shared root. The administrator and configured OpenID readers and writers can browse the primary root. Managed local users see only assigned subfolders.
 
 Apply the change from the project directory. This signs out active sessions.
 
@@ -91,7 +112,7 @@ FILE_LOCATIONS='[{"id":"team","label":"Team","filesystem":"cifs","source":"//nas
 ```
 
 - Each `id` selects a direct child of `LOCATIONS_DIR`. Use 1–64 lowercase letters, digits, underscores or hyphens, starting with a letter or digit. Keep IDs and display labels unique. The ID `local` is reserved. Use a new ID when replacing a share to avoid inheriting old history. Up to 128 extra locations are supported.
-- Extra locations default to read-only for all signed-in users. Set `local_only` to `true` to restrict a share to the local account. Set `writable` to `true` to allow writers to make changes where the server permits. All requests to an SMB share use its host mount credentials. Enforce server permissions there, including access to trash by other SMB clients.
+- Extra locations default to read-only for the administrator and configured OpenID accounts. Set `local_only` to `true` to exclude OpenID accounts. Managed local users always require an explicit grant. Set `writable` to `true` to allow writers to make changes where the server permits. All requests to an SMB share use its host mount credentials. Enforce server permissions there, including access to trash by other SMB clients.
 - For a network share, specify both `filesystem` (`cifs`, `smb3`, `nfs` or `nfs4`) and the exact `source` as mounted. Check with `findmnt --mountpoint /srv/filebrowser-shares/team -o FSTYPE,SOURCE`. These checks prevent writes into a missing mount's local directory or a different export. Leaving both fields out allows ordinary directories.
 - The web container receives the parent directory at `/shares` with one-way mount propagation (`rslave`). Use a host filesystem with shared propagation so newly mounted shares reach the running service. Keep host credentials, app state and unrelated mounts outside this directory. The scanner has no access to it.
 - After sign-in, choose **Local files** above the file list or use **Location** in the sidebar. Choose a share before uploading or scanning. **Save to** chooses a folder within that location. Moves, search, stars and history stay within one location. If a share is unavailable, choose **Retry** after restoring the host mount, or switch back to **Local files**.

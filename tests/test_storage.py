@@ -1,5 +1,6 @@
 import errno
 import os
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -158,6 +159,170 @@ class StorageTest(unittest.TestCase):
         with self.assertRaises(StorageError) as cm:
             self.storage.list("")
         self.assertEqual(cm.exception.status, 503)
+
+    def test_subfolder_operations_use_relative_paths_only(self):
+        (self.root / "Team/Reports").mkdir(parents=True)
+        self.write("Team/elsewhere.pdf")
+        provisioned = self.storage.subfolder("Team/Reports")
+        grant = self.storage.subfolder("Team/Reports", provisioned.identity)
+        self.assertIs(grant._changes, self.storage._changes)
+        self.assertEqual(grant.list("")["entries"], [])
+        grant.create_folder("Archive")
+        with grant.writer("receipt.pdf") as stream:
+            stream.write(b"photo")
+        grant.move("receipt.pdf", "Archive/paid.pdf")
+        self.assertEqual(
+            grant.list("", ".pdf")["entries"], [grant.entry("Archive/paid.pdf")]
+        )
+        self.assertEqual(grant.entry("Archive/paid.pdf")["path"], "Archive/paid.pdf")
+        with grant.open_file("Archive/paid.pdf") as stream:
+            self.assertEqual(stream.read(), b"photo")
+        self.assertEqual(
+            self.storage.subfolder("Team/Reports").identity, provisioned.identity
+        )
+        archive = grant.subfolder("Archive")
+        archive.delete("paid.pdf")
+        grant.delete("Archive")
+        self.assertFalse((grant.root / ".filebrowser-trash").exists())
+        (recovered,) = self.root.glob(".filebrowser-trash/*/paid.pdf")
+        self.assertEqual(recovered.read_bytes(), b"photo")
+        self.assertEqual((self.root / "Team/elsewhere.pdf").read_bytes(), b"contents")
+
+    def test_subfolder_rejects_invalid_paths_and_links(self):
+        self.storage.create_folder("Team")
+        self.write("outside")
+        self.write("Team/inside")
+        (self.root / "Team/link").symlink_to(self.root, target_is_directory=True)
+        (self.root / "Team/hard").hardlink_to(self.root / "outside")
+        for path in (
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "Team/..",
+            "Team/link",
+            "Team/link/Team",
+            "outside",
+        ):
+            with self.subTest(path=path), self.assertRaises(StorageError):
+                self.storage.subfolder(path)
+        grant = self.storage.subfolder("Team")
+        for path in (
+            "../outside",
+            "link/outside",
+            "/outside",
+            "hard",
+            ".filebrowser-trash",
+        ):
+            with self.subTest(path=path):
+                for action in (
+                    grant.entry,
+                    grant.open_file,
+                    grant.delete,
+                    grant.create_folder,
+                    grant.subfolder,
+                ):
+                    with self.assertRaises(StorageError):
+                        action(path)
+                with self.assertRaises(StorageError), grant.writer(path):
+                    self.fail("Invalid write permitted")
+                with self.assertRaises(StorageError):
+                    grant.move("inside", path)
+                with self.assertRaises(StorageError):
+                    grant.move(path, "renamed")
+        self.assertEqual([e["name"] for e in grant.list("")["entries"]], ["inside"])
+        self.assertEqual((self.root / "outside").read_bytes(), b"contents")
+
+    def test_subfolder_rejects_cross_device_walk(self):
+        self.storage.create_folder("Team")
+        original = os.fstat
+
+        def other_device(fd):
+            info = original(fd)
+            if info.st_ino == (self.root / "Team").stat().st_ino:
+                fields = list(info)
+                fields[2] += 1  # Simulate a nested mount without a real mount.
+                return os.stat_result(fields)
+            return info
+
+        with (
+            patch("app.storage.os.fstat", other_device),
+            self.assertRaises(StorageError) as cm,
+        ):
+            self.storage.subfolder("Team")
+        self.assertEqual(cm.exception.status, 403)
+
+    def test_subfolder_is_reverified_after_replacement(self):
+        (self.root / "A/B").mkdir(parents=True)
+        folder = self.storage.subfolder("A/B")
+        for wrong in ("", "not-a-grant", self.storage.subfolder("A").identity):
+            with self.assertRaises(StorageError) as cm:
+                self.storage.subfolder("A/B", wrong)
+            self.assertEqual(cm.exception.status, 403)
+        self.storage.move("A", "Previous")
+        # Even if a symlink resolves to the exact original B, the path is invalid.
+        (self.root / "A").symlink_to(self.root / "Previous", target_is_directory=True)
+        with self.assertRaises(StorageError):
+            folder.list("")
+        (self.root / "A").unlink()
+        (self.root / "A/B").mkdir(parents=True)
+        self.write("A/B/secret")
+        with self.assertRaises(StorageError):
+            self.storage.subfolder("A/B", folder.identity)
+        for action in (
+            folder.open_file,
+            folder.delete,
+            folder.entry,
+            folder.create_folder,
+        ):
+            with self.assertRaises(StorageError) as cm:
+                action("secret")
+            self.assertEqual(cm.exception.status, 403)
+        with self.assertRaises(StorageError):
+            folder.list("")
+        with self.assertRaises(StorageError):
+            folder.usage()
+        with self.assertRaises(StorageError):
+            folder.move("secret", "renamed")
+        with self.assertRaises(StorageError), folder.writer("new"):
+            self.fail("Replaced folder accepted")
+        self.assertEqual((self.root / "A/B/secret").read_bytes(), b"contents")
+
+    def test_subfolder_aborts_write_when_grant_root_moves(self):
+        self.storage.create_folder("Docs")
+        grant = self.storage.subfolder("Docs")
+        with self.assertRaises(StorageError), grant.writer("pending") as stream:
+            stream.write(b"unpublished")
+            self.storage.move("Docs", "Old")
+            self.storage.create_folder("Docs")
+        for name in ("Docs", "Old"):
+            self.assertEqual(list((self.root / name).iterdir()), [])
+
+    def test_folder_birth_time_guards_against_inode_reuse_when_available(self):
+        self.storage.create_folder("Docs")
+
+        def statx(fd, path, flags, mask, result):
+            self.assertEqual((path, flags, mask), (b"", 0x1000, 0x800))
+            self.assertEqual(len(result), 256)
+            struct.pack_into("=I", result, 0, mask)
+            struct.pack_into("=qI", result, 80, 123, 456)
+            return 0
+
+        with patch("app.storage._statx", statx):
+            folder = self.storage.subfolder("Docs")
+            self.assertTrue(folder.identity.endswith(":123000000456"))
+            folder.list("")
+        # Same inode, but the birth time now indicates another directory.
+        with patch("app.storage._birth_ns", return_value=123000000457):
+            with self.assertRaises(StorageError):
+                folder.list("")
+            with self.assertRaises(StorageError):
+                self.storage.subfolder("Docs", folder.identity)
+        with patch("app.storage._statx", None):
+            fallback = self.storage.subfolder("Docs")
+            self.storage.subfolder("Docs", fallback.identity).list("")
+            with self.assertRaises(StorageError):
+                self.storage.subfolder("Docs", folder.identity)
 
     def test_writer_hides_and_discards_partial_files(self):
         with self.assertRaises(RuntimeError), self.storage.writer("new") as stream:

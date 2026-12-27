@@ -405,4 +405,8 @@
   <rect x="15" y="16" width="7" height="6" rx="1.5" />
   <path d="M12 8v4m-6.5 4v-3a1 1 0 0 1 1-1h11a1 1 0 0 1 1 1v3" />
 </symbol>
+<symbol id="users" viewBox="0 0 24 24">
+  <circle cx="9" cy="8" r="3.5" />
+  <path d="M2 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1M16 5a3.3 3.3 0 0 1 0 6.3m2 3.2a5 5 0 0 1 4 5V20" />
+</symbol>
 </svg>

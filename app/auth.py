@@ -8,6 +8,7 @@ import secrets
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -16,6 +17,8 @@ from argon2 import PasswordHasher, Type, extract_parameters
 from argon2.exceptions import VerifyMismatchError
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
+
+from .accounts import Account, Accounts, Grant
 
 COOKIE = "__Host-filebrowser"
 LIFETIME = 8 * 3600
@@ -68,6 +71,18 @@ class Session:
     seen: float
     sub: str = ""
     sid: str = ""
+    account_id: str = ""
+    grants: tuple[Grant, ...] = ()
+
+    @property
+    def admin(self) -> bool:
+        return self.local and not self.account_id
+
+
+def new_password(value: object) -> str:
+    if not isinstance(value, str) or len(value.strip()) < 15 or len(value) > 512:
+        raise HTTPException(400, "Choose a password of 15–512 characters.")
+    return value
 
 
 class Auth:
@@ -93,6 +108,7 @@ class Auth:
                 or not self.username.isprintable()
             ):
                 raise ValueError("Check local login configuration")
+            self.accounts = Accounts(directory, self.username)
         if self.mode != "local":
             from openid_tool import config_from_env
 
@@ -143,6 +159,7 @@ class Auth:
         write: bool,
         sub: str = "",
         sid: str = "",
+        account: Account | None = None,
     ) -> None:
         key = secrets.token_urlsafe(32)
         identity = (
@@ -150,6 +167,9 @@ class Auth:
             if sub
             else ["local", self.username]
         )
+        if account:
+            identity = ["managed", account.id]
+            write = any(grant.writable for grant in account.grants)
         now = time.monotonic()
         session = Session(
             digest(json.dumps(identity)),
@@ -161,6 +181,8 @@ class Auth:
             now,
             sub,
             sid,
+            account.id if account else "",
+            account.grants if account else (),
         )
         with self.lock:
             self.sessions.pop(session_key(request), None)
@@ -172,52 +194,80 @@ class Auth:
         )
         audit("login.local" if not sub else "login.oidc", session.user)
 
-    def local(
-        self, request: Request, response: Response, fields: dict, change: bool = False
-    ):
-        if self.mode == "oidc" or (change and not request.state.session.local):
-            raise HTTPException(403, "Local sign-in unavailable.")
-        self.throttle(request)
-        password = fields.get("password")
-        name = self.username if change else fields.get("username")
-        if not isinstance(password, str) or not 1 <= len(password) <= 512:
-            raise HTTPException(400, "Enter a valid password.")
+    @contextmanager
+    def credential_check(self):
+        # Serialize Argon2 work and permission updates with session issuance.
         if not self.verify_lock.acquire(blocking=False):
             raise HTTPException(429, "Sign-in busy. Try again shortly.")
         try:
+            yield
+        finally:
+            self.verify_lock.release()
+
+    def revoke_local(self, key: str) -> None:
+        with self.lock:
+            self.sessions = {
+                k: s
+                for k, s in self.sessions.items()
+                if not s.local or s.account_id != key
+            }
+
+    def local(
+        self, request: Request, response: Response, fields: dict, change: bool = False
+    ):
+        current = request.state.session
+        if self.mode == "oidc" or (change and (not current or not current.local)):
+            raise HTTPException(403, "Local sign-in unavailable.")
+        self.throttle(request)
+        password = fields.get("password")
+        name = fields.get("username")
+        if change:
+            name = self.username if current.admin else current.name
+        if not isinstance(password, str) or not 1 <= len(password) <= 512:
+            raise HTTPException(400, "Enter a valid password.")
+        with self.credential_check():
+            if change and self.current(request) is not current:
+                raise HTTPException(401, "Please sign in again.")
+            account = self.accounts.find(name) if isinstance(name, str) else None
+            if change and (account.id if account else "") != current.account_id:
+                raise HTTPException(401, "Please sign in again.")
+            # Do the same password work for unknown or disabled accounts.
+            hashed = account.password_hash if account else self.file.read_text().strip()
             try:
-                hashed = self.file.read_text().strip()
                 self.hasher.verify(hashed, password)
-                if name != self.username:
+                if (account and not account.enabled) or (
+                    not account and name != self.username
+                ):
                     raise VerifyMismatchError
             except VerifyMismatchError:
                 audit("login.failed")
                 raise HTTPException(401, "Incorrect username or password.") from None
             if change:
-                new = fields.get("newPassword")
-                if (
-                    not isinstance(new, str)
-                    or not 15 <= len(new.strip()) <= 512
-                    or password == new
-                ):
-                    raise HTTPException(
-                        400, "Choose a different password of 15–512 characters."
+                new = new_password(fields.get("newPassword"))
+                if new == password:
+                    raise HTTPException(400, "Choose a different password.")
+                new_hash = self.hasher.hash(new)
+                if account:
+                    self.accounts.create_or_update(
+                        account.username, True, new_hash, account.grants, account
                     )
-                temp = self.file.with_name("hash-" + secrets.token_hex(12))
-                with temp.open("x") as output:
-                    os.fchmod(output.fileno(), 0o600)
-                    output.write(self.hasher.hash(new))
-                    output.flush()
-                    os.fsync(output.fileno())
-                temp.replace(self.file)
-                with self.lock:
-                    self.sessions = {
-                        k: s for k, s in self.sessions.items() if not s.local
-                    }
-                audit("password.changed", request.state.session.user)
-            self.issue(request, response, self.username, True)
-        finally:
-            self.verify_lock.release()
+                else:
+                    temp = self.file.with_name("hash-" + secrets.token_hex(12))
+                    with temp.open("x") as output:
+                        os.fchmod(output.fileno(), 0o600)
+                        output.write(new_hash)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    temp.replace(self.file)
+                self.revoke_local(current.account_id)
+                audit("password.changed", current.user)
+            self.issue(
+                request,
+                response,
+                account.username if account else self.username,
+                True,
+                account=account,
+            )
 
     def logout(self, request: Request, response: Response) -> dict:
         with self.lock:

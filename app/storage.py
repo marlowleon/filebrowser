@@ -9,6 +9,7 @@ import errno
 import os
 import secrets
 import stat
+import struct
 import threading
 import time
 from collections import deque
@@ -26,7 +27,8 @@ _MAX_VISITS = 25000
 # Python's os.rename can silently replace a file. Linux supports an atomic
 # no-replace operation for both files and directories, even with other writers.
 _RENAME_NOREPLACE = 1
-_renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+_libc = ctypes.CDLL(None, use_errno=True)
+_renameat2 = _libc.renameat2
 _renameat2.argtypes = [
     ctypes.c_int,
     ctypes.c_char_p,
@@ -35,6 +37,36 @@ _renameat2.argtypes = [
     ctypes.c_uint,
 ]
 _renameat2.restype = ctypes.c_int
+
+# Linux UAPI <linux/stat.h> fixes struct statx at 256 bytes. Read only
+# stx_mask (offset 0) and stx_btime (seconds and nanoseconds at offset 80).
+_STATX = struct.Struct("=I76xqI164x")
+_AT_EMPTY_PATH = 0x1000
+_STATX_BTIME = 0x800
+_statx = getattr(_libc, "statx", None)
+if _statx is not None:
+    _statx.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.c_void_p,
+    ]
+    _statx.restype = ctypes.c_int
+
+
+def _birth_ns(fd: int) -> int | None:
+    """Distinguish reused inodes where the kernel and filesystem support it."""
+    if _statx is None:
+        return None
+    buffer = ctypes.create_string_buffer(_STATX.size)
+    if _statx(fd, b"", _AT_EMPTY_PATH, _STATX_BTIME, buffer):
+        code = ctypes.get_errno()
+        if code in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL, errno.EPERM):
+            return None
+        raise OSError(code, os.strerror(code))
+    mask, seconds, nanos = _STATX.unpack(buffer.raw)
+    return seconds * 1_000_000_000 + nanos if mask & _STATX_BTIME else None
 
 
 class Entry(TypedDict):
@@ -135,19 +167,54 @@ class Storage:
         ):
             raise ValueError("Storage must point to a dedicated directory.")
         self._changes = threading.Lock()
+        self._parent: Storage | None = None
+        self._scope: tuple[str, ...] = ()
+        self._birth: int | None = None
 
     @property
     def device(self) -> int:
         return self._info.st_dev
+
+    @property
+    def identity(self) -> str:
+        """Opaque value persisted with the relative path of a folder grant."""
+        key = f"{self.device}:{self._info.st_ino}"
+        return key if self._birth is None else f"{key}:{self._birth}"
+
+    def subfolder(self, path: str, identity: str | None = None) -> "Storage":
+        """Restrict all accessible paths to this verified descendant directory."""
+        parts = _parts(path)
+        with _errors(), self._directory(parts) as fd:
+            child = Storage(self.root / path, root_fd=fd)
+            child._parent = self
+            child._scope = parts
+            child._birth = _birth_ns(fd)
+            child._changes = self._changes
+            if identity is not None and child.identity != identity:
+                raise StorageError(
+                    403, "Folder access has changed. Contact your administrator."
+                )
+            return child
 
     def same_root(self, other: "Storage") -> bool:
         return os.path.samestat(self._info, other._info)
 
     @contextmanager
     def _directory(self, parts: tuple[str, ...]) -> Iterator[int]:
-        fd = os.open(self.root, _DIRECTORY)
+        if self._parent is None:
+            fd = os.open(self.root, _DIRECTORY)
+        else:
+            # The delegated root path is metadata only. Reopen every component
+            # from the trusted mount, including when committing a pending upload.
+            with self._parent._directory(self._scope) as anchor:
+                fd = os.dup(anchor)
         try:
-            if not os.path.samestat(self._info, os.fstat(fd)):
+            same = os.path.samestat(self._info, os.fstat(fd))
+            if self._parent is not None and (not same or _birth_ns(fd) != self._birth):
+                raise StorageError(
+                    403, "Folder access has changed. Contact your administrator."
+                )
+            if not same:
                 raise StorageError(503, "Storage mount changed. Restart required.")
             for name in parts:
                 child = os.open(name, _DIRECTORY, dir_fd=fd)
@@ -308,9 +375,14 @@ class Storage:
             if self._kind(info) == "folder":
                 os.rmdir(parts[-1], dir_fd=parent)
                 return
-            with self._directory(()) as root, suppress(FileExistsError):
+            # Keep operator recovery at the original mount. Only the verified
+            # source descriptor and basename come from the delegated tree.
+            store: Storage = self
+            while store._parent is not None:
+                store = store._parent
+            with store._directory(()) as root, suppress(FileExistsError):
                 os.mkdir(_TRASH, 0o700, dir_fd=root)
-            with self._directory((_TRASH,)) as trash:
+            with store._directory((_TRASH,)) as trash:
                 attrs = os.fstat(trash)
                 if attrs.st_uid != os.geteuid() or attrs.st_mode & 0o077:
                     raise StorageError(
@@ -320,7 +392,7 @@ class Storage:
                 slot = stamp + "-" + secrets.token_hex(12)
                 os.mkdir(slot, 0o700, dir_fd=trash)
                 try:
-                    with self._directory((_TRASH, slot)) as dst:
+                    with store._directory((_TRASH, slot)) as dst:
                         _rename(parent, parts[-1], dst, parts[-1])
                 except BaseException:
                     os.rmdir(slot, dir_fd=trash)

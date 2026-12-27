@@ -32,7 +32,7 @@ class ProviderError(Exception):
     pass
 
 
-class ApiTest(unittest.IsolatedAsyncioTestCase):
+class ApiFixture(unittest.IsolatedAsyncioTestCase):
     password: str
     password_hash: str
 
@@ -107,6 +107,8 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         client.headers["x-csrf-token"] = profile["csrf"]
         return profile
 
+
+class ApiTest(ApiFixture):
     def test_configuration_fails_closed(self):
         for settings in (
             {"mode": "unknown"},

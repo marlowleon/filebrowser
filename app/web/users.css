@@ -1,0 +1,345 @@
+#manageUsers .icon {
+  margin-left: 0;
+  color: inherit;
+  width: 19px;
+}
+.noLocations :is(.caption, nav, .divider, .storage, .search, .content) {
+  display: none;
+}
+#noAccess {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  text-align: center;
+  min-height: 60dvh;
+  padding: 24px;
+  gap: 14px;
+}
+#noAccess p {
+  max-width: 360px;
+  margin-bottom: 8px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+dialog.usersPanel,
+dialog.userEditor {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  max-width: min(740px, 95vw);
+  width: 740px;
+  max-height: 90dvh;
+  overflow: hidden;
+}
+dialog.userEditor {
+  width: 630px;
+  grid-template-rows: auto minmax(0, 1fr) auto auto auto;
+}
+:is(.usersPanel, .userEditor, .userReset, .userConfirm):not([open]) {
+  display: none;
+}
+.usersPanel > div:nth-child(2),
+.userEditor > div:nth-child(2) {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 6px;
+  margin: -6px;
+}
+.usersPanel > div:nth-child(2) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.usersPanel > .row:first-child,
+.userEditor > .row:first-child {
+  margin-bottom: 15px;
+}
+.userTools,
+.userActions,
+.userRow,
+.userIdentity,
+.grantHeading,
+.grantRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.userTools {
+  margin-bottom: 17px;
+}
+.usersPanel .userTools label,
+.userEditor .grantHeading label {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  width: auto;
+  flex: 1;
+  margin: 0;
+  height: 40px;
+  font-weight: 400;
+}
+.usersPanel .userTools input,
+.userEditor .grantHeading input {
+  padding: 0;
+}
+.userNotice:not(:empty) {
+  font-size: 13px;
+  color: var(--secondary);
+  margin: 0 0 14px;
+}
+.userList {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  min-height: 0;
+}
+.userList:empty,
+.grantList:empty {
+  display: none;
+}
+.userList .empty {
+  min-height: 240px;
+  border: 0;
+}
+.userRow {
+  padding: 15px;
+}
+.userRow + .userRow,
+.grantRow + .grantRow {
+  border-top: 1px solid var(--line);
+}
+.userAvatar {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  color: var(--accent);
+  background: var(--tint);
+  font-weight: 640;
+  text-transform: uppercase;
+}
+.userDetails {
+  min-width: 0;
+  flex: 1;
+  font-weight: 590;
+}
+.userDetails small {
+  margin-top: 4px;
+}
+.userStatus {
+  font-size: 12px;
+  font-weight: 570;
+  background: var(--track);
+  color: var(--secondary);
+  padding: 5px 9px;
+  border-radius: 20px;
+}
+.userStatus.enabled {
+  color: #056656;
+  background: #e4f7f1;
+}
+[data-theme="dark"] .userStatus.enabled {
+  color: #7fe4d0;
+  background: #1a403e;
+}
+.userActions {
+  gap: 2px;
+  margin-left: 6px;
+}
+.userActions button:first-child,
+.grantHeading button {
+  font-size: 13px;
+  padding: 8px 11px;
+  gap: 6px;
+}
+.userActions button:first-child {
+  margin-right: 5px;
+}
+.userActions .icon,
+.grantHeading .icon {
+  height: 16px;
+  width: 16px;
+}
+button.remove:hover {
+  color: var(--error);
+}
+
+.userIdentity {
+  gap: 24px;
+  align-items: flex-end;
+}
+.userIdentity label:first-child {
+  flex: 1;
+  min-width: 0;
+}
+.userEditor label.userToggle {
+  display: flex;
+  align-items: center;
+  height: 43px;
+  gap: 7px;
+  cursor: pointer;
+}
+.userEditor .userToggle input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+}
+.userEditor input:read-only {
+  color: var(--secondary);
+  background: var(--soft);
+}
+.userCredentials {
+  display: grid;
+  gap: 13px;
+  grid-template-columns: 1fr 1fr;
+}
+.userEditor label,
+.userCredentials label,
+.userEditor input,
+.userCredentials input {
+  min-width: 0;
+}
+.userCredentials label {
+  margin-bottom: 7px;
+}
+.userReset p {
+  margin-bottom: 15px;
+}
+.passHint {
+  margin: 0 0 18px;
+}
+.grantHeading {
+  justify-content: space-between;
+  padding: 16px 0 12px;
+  border-top: 1px solid var(--line);
+}
+.grantHeading h3 {
+  font-size: 14px;
+  font-weight: 620;
+  white-space: nowrap;
+}
+.userEditor .grantHeading label {
+  max-width: 190px;
+  height: 36px;
+}
+.grantList {
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  max-height: min(25dvh, 225px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+  margin-bottom: 18px;
+}
+.grantList > small {
+  padding: 13px;
+}
+.grantRow {
+  padding: 9px 12px;
+  gap: 9px;
+}
+.grantRow > .icon {
+  color: var(--accent);
+}
+.grantLabel {
+  flex: 1;
+  min-width: 0;
+  font-weight: 510;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.grantRow select {
+  max-width: 45%;
+  width: 145px;
+  padding: 7px;
+  font-size: 13px;
+}
+.grantRow select:focus-visible {
+  outline: 2px solid var(--accent);
+}
+.userEditor .grantSummary,
+.folderHint {
+  line-height: 1.55;
+  background: var(--soft);
+  border-radius: 10px;
+  padding: 11px 13px;
+}
+.folderHint {
+  margin-top: 12px;
+}
+.userEditor .grantSummary {
+  margin-top: 14px;
+}
+.userEditor footer {
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  margin-top: 17px;
+}
+
+@media (max-width: 640px) {
+  dialog.usersPanel,
+  dialog.userEditor {
+    max-width: 96vw;
+    padding: 16px;
+    max-height: 94dvh;
+  }
+  .userTools {
+    gap: 5px;
+  }
+  .userTools button.primary {
+    padding: 10px;
+    font-size: 13px;
+    gap: 5px;
+  }
+  .userRow {
+    flex-wrap: wrap;
+    padding: 13px;
+  }
+  .userActions {
+    margin-left: 0;
+    width: 100%;
+    gap: 10px;
+    justify-content: flex-end;
+  }
+  .userActions button:first-child {
+    margin-right: auto;
+    min-width: 80px;
+  }
+  .userIdentity {
+    gap: 14px;
+  }
+  .userCredentials {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .userEditor .grantHeading {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .userEditor .grantHeading label {
+    min-width: 150px;
+    max-width: 100%;
+  }
+  .grantRow {
+    padding: 9px;
+    gap: 6px;
+  }
+}
+@media (max-width: 390px) {
+  .grantRow > .icon {
+    display: none;
+  }
+  .userTools .primary .icon {
+    display: none;
+  }
+  .userTools .search {
+    padding: 0 7px;
+    gap: 5px;
+  }
+}

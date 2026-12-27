@@ -10,6 +10,7 @@
     <link rel="preload" href="/web/inter.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/web/style.css" />
     <link rel="stylesheet" href="/web/scan.css" />
+    <link rel="stylesheet" href="/web/users.css" />
     <script type="module" src="/web/app.js"></script>
   </head>
   <body>
@@ -83,6 +84,9 @@
         <button class="sideScan write" id="sideScan">
           <i data-icon="scan-line"></i>Smart Scan<i data-icon="plus"></i>
         </button>
+        <button class="sideScan" id="manageUsers" aria-haspopup="dialog" hidden>
+          <i data-icon="users"></i>Users
+        </button>
         <div class="spacer"></div>
         <div class="storage">
           <div><i data-icon="hard-drive"></i>Disk usage <span id="percent"></span></div>
@@ -124,6 +128,12 @@
           </button>
           <input type="file" id="uploader" multiple hidden />
         </header>
+        <section id="noAccess" hidden>
+          <span class="medallion"><i data-icon="lock-keyhole"></i></span>
+          <h1>No file access yet</h1>
+          <p>Ask an administrator to give you access to a folder or network share.</p>
+          <button id="checkAccess"><i data-icon="refresh-cw"></i>Check again</button>
+        </section>
         <section class="content">
           <div id="locationBar" class="row" hidden>
             <button id="currentLocation" class="plain" aria-haspopup="dialog"></button>

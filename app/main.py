@@ -18,9 +18,9 @@ from starlette.concurrency import run_in_threadpool as offload
 from starlette.requests import ClientDisconnect
 
 from . import scan_client
-from .auth import Auth, audit, valid_csrf
+from .auth import Auth, audit, new_password, valid_csrf
 from .library import Library
-from .locations import locations
+from .locations import accessible, locations, validate_grants
 from .storage import Storage, StorageError
 
 MIB = 1024 * 1024
@@ -150,13 +150,14 @@ def create_app(
     async def selected_library(request: Request):
         # Bound remote operations through the end of a streamed response. Leave
         # worker threads available for local files and sign-in during NAS outages.
-        location = request.state.location
+        access = request.state.location
+        location = access.location
         remote = location.id != "local"
         with (
             capacity(remote_slots) if remote else nullcontext(),
             capacity(location.slots) if remote else nullcontext(),
         ):
-            library = await offload(location.open)
+            library = await offload(access.open)
             recheck(request)
             yield library
 
@@ -187,15 +188,16 @@ def create_app(
         request.state.session = session
         if session is None and path not in ("/api/login", "/api/session"):
             raise HTTPException(401, "Please sign in again.")
-        if path not in ("/api/session", "/api/login", "/api/password", "/api/logout"):
+        admin_route = path.startswith("/api/admin/")
+        if admin_route:
+            if not session or not session.admin:
+                raise HTTPException(403, "Administrator access required.")
+        elif path not in ("/api/session", "/api/login", "/api/password", "/api/logout"):
             chosen = request.query_params.getlist("location")
-            loc = roots.get(chosen[0] if chosen else "local")
-            if (
-                not session
-                or len(chosen) > 1
-                or not loc
-                or not loc.available_to(session)
-            ):
+            if not session or len(chosen) > 1:
+                raise HTTPException(400, "Unknown storage location.")
+            loc = accessible(roots, session).get(chosen[0] if chosen else "local")
+            if not loc:
                 raise HTTPException(400, "Unknown storage location.")
             request.state.location = loc
         if request.method != "POST":
@@ -211,8 +213,12 @@ def create_app(
             )
         ):
             raise HTTPException(403, "Refresh this page and try again.")
-        if path not in ("/api/login", "/api/logout", "/api/password", "/api/star") and (
-            not session or not session.write or not request.state.location.writable
+        if (
+            not admin_route
+            and path not in ("/api/login", "/api/logout", "/api/password", "/api/star")
+            and (
+                not session or not session.write or not request.state.location.writable
+            )
         ):
             raise HTTPException(403, "Write access required.")
         if path != "/api/upload" and not path.startswith("/api/scan/"):
@@ -221,7 +227,9 @@ def create_app(
                 != "application/json"
             ):
                 raise HTTPException(415, "Use JSON for this request.")
-            request.state.fields = parse(await read(request, 16384))
+            request.state.fields = parse(
+                await read(request, 262144 if admin_route else 16384)
+            )
 
     @app.middleware("http")
     async def security(request: Request, call_next):
@@ -257,16 +265,16 @@ def create_app(
         s = request.state.session
         if not s:
             return {"mode": request.state.mode}
+        locations = [loc.profile(s) for loc in accessible(roots, s).values()]
         return {
             "mode": request.state.mode,
             "name": s.name,
+            "admin": s.admin,
             "local": s.local,
-            "write": s.write,
+            "write": any(loc["writable"] for loc in locations),
             "csrf": s.csrf,
             "maxUpload": max_upload,
-            "locations": [
-                loc.profile(s) for loc in roots.values() if loc.available_to(s)
-            ],
+            "locations": locations,
         }
 
     @app.post("/api/login")
@@ -282,6 +290,69 @@ def create_app(
     @app.post("/api/logout")
     def logout(request: Request, response: Response):
         return auth.logout(request, response)
+
+    @app.get("/api/admin/users")
+    def users(request: Request):
+        session = request.state.session
+        return {
+            "users": auth.accounts.users(),
+            "locations": [
+                access.profile(session)
+                for access in accessible(roots, session).values()
+            ],
+        }
+
+    @app.post("/api/admin/users")
+    def save_user(request: Request):
+        fields = request.state.fields
+        required = {"username", "enabled", "grants"}
+        editing = "id" in fields
+        if editing:
+            required.update({"id", "revision"})
+        else:
+            required.add("password")
+        if not required <= fields.keys() or fields.keys() - required - {"password"}:
+            raise HTTPException(400, "Invalid user settings.")
+        previous = auth.accounts.existing(fields) if editing else None
+        grants = validate_grants(
+            fields["grants"], roots, previous.grants if previous else ()
+        )
+        with auth.credential_check():
+            recheck(request)
+            if previous and "password" not in fields:
+                hashed = previous.password_hash
+            else:
+                hashed = auth.hasher.hash(new_password(fields.get("password")))
+            key = auth.accounts.create_or_update(
+                fields["username"], fields["enabled"], hashed, grants, previous
+            )
+            auth.revoke_local(key)
+        actor = request.state.session.user
+        if not previous:
+            audit("user.created", actor, key)
+        else:
+            if "password" in fields:
+                audit("user.password_reset", actor, key)
+            if previous.enabled != fields["enabled"]:
+                audit(
+                    "user.enabled" if fields["enabled"] else "user.disabled", actor, key
+                )
+            if grants != previous.grants:
+                audit("user.permissions", actor, key)
+        return {"ok": True}
+
+    @app.post("/api/admin/users/delete")
+    def delete_user(request: Request):
+        fields = request.state.fields
+        if fields.keys() != {"id", "revision"}:
+            raise HTTPException(400, "Select the account to delete.")
+        with auth.credential_check():
+            recheck(request)
+            previous = auth.accounts.existing(fields)
+            auth.accounts.delete(previous)
+            auth.revoke_local(previous.id)
+        audit("user.deleted", request.state.session.user, previous.id)
+        return {"ok": True}
 
     @app.get("/api/files")
     def files(

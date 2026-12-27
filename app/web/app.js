@@ -99,6 +99,7 @@ const post = async (op, fields = {}, scope) =>
 // A new object is created each time a location is entered, even on Back.
 // Work that outlives the view keeps its original target.
 const multiple = () => user.locations.length > 1;
+const locationLabel = () => (multiple() || drive.id !== "local" ? drive.label : "");
 const writable = (scope) => !!(scope?.writable && user.write);
 const canWrite = (scope = drive) => scope === drive && ready && writable(scope);
 function locationURL(url, scope) {
@@ -166,15 +167,16 @@ function modal(title, cls = "") {
   return { dialog, content, foot, error };
 }
 
-const locationIcon = (item) => (item.id === "local" ? "hard-drive" : "network");
+const locationIcon = (item) =>
+  item.id === "local" ? "hard-drive" : item.kind === "folder" ? "folder" : "network";
 function locationMark(item) {
   const mark = el("span", "locationMark");
   mark.append(glyph(locationIcon(item)));
   return mark;
 }
 function showLocation() {
-  $("locationPicker").hidden = $("locationBar").hidden = !multiple();
-  if (!multiple()) return;
+  $("locationPicker").hidden = $("locationBar").hidden = !locationLabel();
+  if (!locationLabel()) return;
   const name = el("span", "locationName");
   name.append(el("small", "", "Location"), el("bdi", "ellipsis", drive.label));
   $("locationPicker").replaceChildren(locationMark(drive), name, glyph("chevrons-up-down"));
@@ -227,7 +229,8 @@ function chooseLocation() {
       choice.dataset.location = item.id;
       choice.setAttribute("aria-pressed", String(selected));
       const label = el("span", "locationName");
-      const kind = item.id === "local" ? "Local storage" : "Network share";
+      const kind =
+        item.id === "local" ? "Local storage" : item.kind === "folder" ? "Local folder" : "Network share";
       label.append(
         el("bdi", "", item.label),
         el("small", "", kind + (writable(item) ? " · Read and write" : " · Read only")),
@@ -319,9 +322,10 @@ function newFolder(folder = path, after = load, scope = drive) {
   });
 }
 
-function chooseFolder(start, scope = drive) {
-  if (!canWrite(scope)) return Promise.resolve(null);
-  const { dialog, content, foot, error } = modal("Choose a folder");
+function chooseFolder(start, scope = drive, validateGrant = null) {
+  if (validateGrant ? !user.admin || scope.id !== "local" : !canWrite(scope))
+    return Promise.resolve(null);
+  const { dialog, content, foot, error } = modal(validateGrant ? "Choose local folder" : "Choose a folder");
   let here = start,
     selected = null,
     ticket = 0;
@@ -337,20 +341,28 @@ function chooseFolder(start, scope = drive) {
     },
     "primary",
   );
-  const create = button("New folder", "folder-plus", () => newFolder(here, () => browse(here), scope), "");
-  foot.append(create, accept);
+  const create = button(
+    "New folder",
+    "folder-plus",
+    () => newFolder(here, () => browse(here), scope),
+    "",
+  );
+  foot.append(validateGrant ? button("Cancel", "", () => dialog.close(), "") : create, accept);
+  const hint = el("small", "folderHint");
+  if (validateGrant) content.append(hint);
   async function browse(folder) {
     const id = ++ticket;
     list.replaceChildren();
     create.disabled = accept.disabled = true;
     error.textContent = "";
-    const root = multiple() ? scope.label : "All files";
+    hint.textContent = "";
+    const root = validateGrant ? scope.label : locationLabel() || "All files";
     folderName.textContent = folder ? root + " / " + folder.split("/").join(" / ") : root;
     if (folder)
       list.append(button("Up one level", "arrow-left", () => browse(parent(folder)), "plain pick"));
     try {
       const data = await getFiles({ path: folder }, scope);
-      if (id !== ticket || scope !== drive) return;
+      if (id !== ticket || (!validateGrant && scope !== drive)) return;
       const folders = data.entries.filter((f) => f.kind === "folder");
       for (const item of folders) {
         const row = button("", "folder", () => browse(item.path), "plain pick");
@@ -360,7 +372,10 @@ function chooseFolder(start, scope = drive) {
       if (!folders.length) list.append(el("small", "", "No subfolders"));
       if (data.truncated) error.textContent = "Some folders could not be listed.";
       here = folder;
-      create.disabled = accept.disabled = false;
+      create.disabled = false;
+      const reason = validateGrant?.(folder);
+      accept.disabled = !!reason;
+      if (validateGrant) hint.textContent = reason || "Access includes all subfolders.";
     } catch (e) {
       if (id === ticket) error.textContent = e.message;
     }
@@ -374,7 +389,7 @@ function scan(initial, scope = drive) {
   if (!canWrite(scope)) return;
   return startScan({
     path,
-    locationLabel: multiple() ? scope.label : "",
+    locationLabel: locationLabel(),
     api: (url, options) => {
       if (!canWrite(scope)) throw new Error("Reopen Smart Scan from the original location.");
       return api(locationURL(url, scope), options);
@@ -708,7 +723,7 @@ function crumbs() {
   }
   box.append(el("h1", "", title));
   box.scrollLeft = box.scrollWidth;
-  document.title = title + (multiple() ? " · " + drive.label : "") + " · filebrowser";
+  document.title = title + (locationLabel() ? " · " + drive.label : "") + " · filebrowser";
 }
 function setUsage(usage) {
   const meter = document.querySelector(".storage progress");
@@ -838,7 +853,7 @@ async function upload(fileList, { scope, dest } = uploadTarget()) {
   if (uploading) return toast("Wait for the current upload to finish.");
   uploading = true;
   const failures = [];
-  const context = multiple() ? " · " + scope.label : "";
+  const context = locationLabel() ? " · " + scope.label : "";
   try {
     for (const [i, f] of files.entries()) {
       toast("Uploading " + (i + 1) + " of " + files.length + context + " · " + f.name, true);
@@ -898,8 +913,22 @@ $("sideScan").onclick = $("startScan").onclick = () => {
   sidebar(false);
   scan();
 };
+async function manageUsers() {
+  if (!user?.admin) return;
+  sidebar(false);
+  try {
+    const { showUsers } = await import("./users.js");
+    if (document.querySelector("dialog[open]")) return;
+    showUsers({ api, post, modal, button, el, glyph, chooseFolder });
+  } catch (error) {
+    toast(error.message);
+  }
+}
+$("manageUsers").onclick = manageUsers;
+$("checkAccess").onclick = () => location.reload();
 $("account").onclick = (e) =>
   showMenu(e.currentTarget, [
+    user.admin && ["Users", "users", manageUsers],
     user.local && [
       "Change password",
       "key-round",
@@ -916,7 +945,7 @@ $("account").onclick = (e) =>
             if (newPassword !== confirm) throw new Error("The passwords don’t match.");
             await post("password", { password, newPassword });
             user = await (await api("/api/session")).json();
-            toast("Password changed. Other local sessions ended.");
+            toast("Password changed. Your other sessions ended.");
           },
         ),
     ],
@@ -970,7 +999,7 @@ window.onpopstate = (e) => {
 document.addEventListener("keydown", (e) => {
   if (!user?.csrf || document.querySelector("dialog[open]")) return;
   if (e.key === "Escape") sidebar(false);
-  if (e.key === "/" && e.target !== $("search") && !e.metaKey && !e.ctrlKey) {
+  if (drive && e.key === "/" && e.target !== $("search") && !e.metaKey && !e.ctrlKey) {
     e.preventDefault();
     $("search").focus();
   }
@@ -1032,11 +1061,19 @@ async function boot() {
   $("workspace").hidden = false;
   $("username").textContent = user.name;
   $("avatar").textContent = user.name[0].toUpperCase();
-  $("accountType").textContent = user.local
-    ? "Local account"
-    : user.write
-      ? "OpenID"
-      : "OpenID · Read only";
-  await navigate("files", "", false, "local");
+  $("accountType").textContent = user.admin
+    ? "Administrator"
+    : (user.local ? "Local account" : "OpenID") + (user.write ? "" : " · Read only");
+  $("manageUsers").hidden = !user.admin;
+  const first = user.locations[0];
+  $("workspace").classList.toggle("noLocations", !first);
+  $("noAccess").hidden = !!first;
+  if (!first) {
+    ready = false;
+    drive = undefined;
+    updateActions();
+    return;
+  }
+  await navigate("files", "", false, first.id);
 }
 boot().catch((e) => toast(e.message, true));

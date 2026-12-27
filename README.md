@@ -6,6 +6,7 @@ A self-hosted browser for one shared file tree. The web app serves HTTPS on port
 - Preview common images and small text files. Download other formats, including PDFs, as attachments.
 - Keep personal starred items, recent activity and a history of scans. All authorized accounts see the **same files**.
 - Use a local administrator, OpenID Connect with reader and writer roles, or both.
+- Switch between light, dark and device themes at sign-in or under **Theme** in the sidebar. The default follows your device. Your choice is saved in this browser.
 
 ## Start with local login
 

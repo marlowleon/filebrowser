@@ -33,6 +33,20 @@ function button(label, name, click, cls = "plain", iconOnly = false) {
   return b;
 }
 document.querySelectorAll("[data-icon]").forEach((i) => i.replaceWith(glyph(i.dataset.icon)));
+const themes = [
+  ["light", "sun", "Light mode"],
+  ["dark", "moon", "Dark mode"],
+  ["system", "monitor", "Use device theme"],
+];
+for (const group of document.querySelectorAll(".appearance")) {
+  for (const [value, symbol, label] of themes) {
+    const toggle = button(label, symbol, () => preferences.set("theme", value), "plain square", true);
+    toggle.dataset.appearanceChoice = value;
+    toggle.setAttribute("aria-pressed", String(document.documentElement.dataset.appearance === value));
+    group.append(toggle);
+  }
+}
+
 let user,
   section = "files",
   path = "",
@@ -41,7 +55,7 @@ let user,
   listing = 0,
   sortBy = "name",
   reverse = false;
-let grid = localStorage.getItem("display") === "grid";
+let grid = preferences.get("display") === "grid";
 let toastTimer, searchTimer;
 function toast(text, stay = false) {
   clearTimeout(toastTimer);
@@ -714,7 +728,7 @@ document
 for (const mode of ["grid", "list"])
   $(mode).onclick = () => {
     grid = mode === "grid";
-    localStorage.setItem("display", mode);
+    preferences.set("display", mode);
     render();
   };
 $("search").oninput = (e) => {

@@ -23,6 +23,7 @@ jobs:
           ruff check app tests
           mypy --ignore-missing-imports --check-untyped-defs app tests
           for source in app/web/*.js; do node --input-type=module --check < "$source"; done
+          node --test tests/preferences.test.mjs
           sh -n setup.sh
           python -W error -m unittest -v tests.test_api tests.test_storage tests.test_library
       - name: Build and test offline OCR

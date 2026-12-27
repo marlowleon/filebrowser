@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#fafaff" />
     <title>filebrowser</title>
+    <script src="/web/preferences.js"></script>
     <link rel="icon" href="/web/logo.svg" />
     <link rel="preload" href="/web/inter.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/web/style.css" />
@@ -52,7 +53,10 @@
           >
           <p class="error" id="loginError" role="alert"></p>
         </div>
-        <div class="secure"><i data-icon="lock-keyhole"></i> Secure connection</div>
+        <div class="row loginFooter">
+          <div class="secure"><i data-icon="lock-keyhole"></i> Secure connection</div>
+          <div class="switch appearance" role="group" aria-label="Theme"></div>
+        </div>
       </section>
       <section class="intro">
         <div class="orbit"></div>
@@ -83,6 +87,10 @@
           <div><i data-icon="hard-drive"></i>Disk usage <span id="percent"></span></div>
           <progress max="100" value="0" aria-label="Disk usage"></progress>
           <small id="disk"></small>
+        </div>
+        <div class="row themeRow">
+          Theme
+          <div class="switch appearance" role="group" aria-label="Theme"></div>
         </div>
         <button class="plain" id="account" aria-label="Account settings">
           <span id="avatar"></span

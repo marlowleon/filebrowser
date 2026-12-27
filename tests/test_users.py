@@ -1,4 +1,4 @@
-"""Managed local accounts, permissions and revocation through the HTTP API."""
+"""Managed local and OpenID accounts, permissions and revocation through the HTTP API."""
 
 import json
 import secrets
@@ -330,3 +330,224 @@ class UserApiTest(ApiFixture):
         self.assertEqual(result.status_code, 200)
         self.assertEqual((await member.get(FILES)).status_code, 401)
         self.assertEqual((await member.post(LOGIN, json=self.account)).status_code, 401)
+
+
+class OidcRegistrationTest(ApiFixture):
+    async def asyncSetUp(self):
+        self.folder = self.root / "Documents/Example"
+        self.folder.mkdir(parents=True)
+        (self.shares / "team").mkdir(parents=True)
+        (self.shares / "archive").mkdir()
+        (self.shares / "archive/note.txt").write_bytes(b"archive")
+        await self.restart()
+
+    async def restart(self):
+        self.app = self.make(
+            "both",
+            OIDC_AUTO_REGISTER="true",
+            OIDC_WRITERS="[]",
+            OIDC_READERS="[]",
+            FILE_LOCATIONS=json.dumps([{**TEAM, "local_only": True}, ARCHIVE]),
+        )
+        self.admin = await self.client(self.app)
+        self.assertTrue((await self.login(self.admin))["admin"])
+
+    async def member(self, subject="first"):
+        client = await self.client(self.app)
+        profile = await self.login(client, subject)
+        self.assertFalse(profile["local"])
+        self.assertFalse(profile["admin"])
+        return client, profile
+
+    async def account(self, subject="first"):
+        users = (await self.admin.get(USERS)).json()["users"]
+        identity = {"issuer": self.provider.issuer, "subject": subject}
+        (user,) = [row for row in users if row.get("oidc") == identity]
+        return user
+
+    async def edit(self, user, **changes):
+        fields = ("id", "revision", "username", "enabled", "grants")
+        body = {key: user[key] for key in fields}
+        return await self.admin.post(USERS, json={**body, **changes})
+
+    async def test_registration_grants_no_files_admin_or_password_access(self):
+        member, profile = await self.member()
+        self.assertEqual(profile["locations"], [])
+        self.assertFalse(profile["write"])
+        user = await self.account()
+        # The provider display name deliberately matches the bootstrap admin.
+        self.assertEqual(user["username"], "admin")
+        self.assertTrue(user["enabled"])
+        self.assertEqual(user["grants"], [])
+        for query in ("", "?location=local", "?location=archive", "?location=team"):
+            self.assertEqual((await member.get(FILES + query)).status_code, 400)
+        self.assertEqual((await member.get(USERS)).status_code, 403)
+        self.assertEqual((await member.post(USERS, json={})).status_code, 403)
+        password = secrets.token_urlsafe(24)
+        change = await member.post(
+            "/api/password", json={"password": self.password, "newPassword": password}
+        )
+        self.assertEqual(change.status_code, 403)
+        self.assertEqual((await self.edit(user, password=password)).status_code, 400)
+        self.assertEqual((await self.edit(user, grants=[SHARE])).status_code, 400)
+        self.assertEqual(await self.account(), user)
+
+    async def test_explicit_grants_persist_for_subject_only_across_restart(self):
+        first, _ = await self.member()
+        original = await self.account()
+        archive = {**SHARE, "location": "archive"}
+        result = await self.edit(original, grants=[FOLDER, archive])
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual((await first.get(FILES)).status_code, 401)
+        await self.restart()
+        returning, profile = await self.member()
+        self.assertEqual((await self.account())["id"], original["id"])
+        self.assertEqual(len(profile["locations"]), 2)
+        folder = next(
+            item["id"]
+            for item in profile["locations"]
+            if item["id"].startswith("folder-")
+        )
+        upload = await returning.post(
+            "/api/upload",
+            params={"location": folder, "path": "report"},
+            content=b"approved",
+        )
+        self.assertEqual(upload.status_code, 200)
+        self.assertEqual((self.folder / "report").read_bytes(), b"approved")
+        download = await returning.get("/api/download?location=archive&path=note.txt")
+        self.assertEqual(download.content, b"archive")
+        denied = await returning.post(
+            "/api/delete?location=archive", json={"path": "note.txt"}
+        )
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(
+            (await returning.get(FILES + "?location=team")).status_code, 400
+        )
+
+        other, second = await self.member("second")
+        self.assertEqual(second["name"], profile["name"])
+        self.assertEqual(second["locations"], [])
+        self.assertNotEqual((await self.account("second"))["id"], original["id"])
+        direct = await other.get(FILES, params={"location": folder})
+        self.assertEqual(direct.status_code, 400)
+
+    async def test_matching_local_username_never_links_or_inherits_its_grants(self):
+        local = {
+            "username": "Casey.1",
+            "password": secrets.token_urlsafe(24),
+            "grants": [FOLDER],
+            "enabled": True,
+        }
+        self.assertEqual((await self.admin.post(USERS, json=local)).status_code, 200)
+        claims = {"sub": "first", "preferred_username": local["username"]}
+        self.provider.finish.return_value = claims, None
+        client = await self.client(self.app)
+        result = await client.get("/auth/callback")
+        self.assertEqual(result.headers["location"], "/")
+        profile = (await client.get(SESSION)).json()
+        self.assertFalse(profile["local"])
+        self.assertEqual(profile["locations"], [])
+        registered = await self.account()
+        self.assertEqual(registered["username"], local["username"])
+        users = (await self.admin.get(USERS)).json()["users"]
+        (existing,) = [user for user in users if user["id"] != registered["id"]]
+        self.assertEqual(existing["grants"], [FOLDER])
+
+    async def test_share_requiring_a_grant_excludes_global_roles(self):
+        self.app = self.make(
+            "both",
+            OIDC_AUTO_REGISTER="true",
+            FILE_LOCATIONS=json.dumps([{**TEAM, "require_grant": True}]),
+        )
+        self.admin = await self.client(self.app)
+        await self.login(self.admin)
+        target = FILES + "?location=team"
+        self.assertEqual((await self.admin.get(target)).status_code, 200)
+        for subject in ("reader", "writer", "first"):
+            member, profile = await self.member(subject)
+            self.assertNotIn("team", [item["id"] for item in profile["locations"]])
+            self.assertEqual((await member.get(target)).status_code, 400)
+        grant = {**SHARE, "writable": True}
+        self.assertEqual(
+            (await self.edit(await self.account(), grants=[grant])).status_code, 200
+        )
+        approved, profile = await self.member()
+        self.assertEqual(profile["locations"], [TEAM])
+        saved = await approved.post(
+            "/api/upload?location=team&path=test", content=b"ok"
+        )
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual((self.shares / "team/test").read_bytes(), b"ok")
+        # A stricter mount policy overrides even a previously saved grant.
+        await self.restart()
+        restricted, profile = await self.member()
+        self.assertEqual(profile["locations"], [])
+        self.assertEqual((await restricted.get(target)).status_code, 400)
+
+    async def test_disabled_subject_stays_disabled_until_removed(self):
+        await self.member()
+        granted = await self.edit(await self.account(), grants=[FOLDER])
+        self.assertEqual(granted.status_code, 200)
+        member, _ = await self.member()
+        original = await self.account()
+        disabled = await self.edit(original, enabled=False)
+        self.assertEqual(disabled.status_code, 200)
+        self.assertEqual((await member.get(FILES)).status_code, 401)
+        denied = await member.get("/auth/callback")
+        self.assertEqual(denied.headers["location"], "/?signin=failed")
+        self.assertEqual((await member.get(FILES)).status_code, 401)
+        current = await self.account()
+        self.assertFalse(current["enabled"])
+        self.assertEqual(current["id"], original["id"])
+        key = {"id": current["id"], "revision": current["revision"]}
+        self.assertEqual((await self.admin.post(DELETE, json=key)).status_code, 200)
+        _, new_profile = await self.member()
+        self.assertEqual(new_profile["locations"], [])
+        self.assertNotEqual((await self.account())["id"], original["id"])
+
+    async def test_issuer_client_and_subject_are_separate_identity_boundaries(self):
+        await self.member()
+        original = await self.account()
+        self.assertEqual((await self.edit(original, grants=[FOLDER])).status_code, 200)
+        for issuer, client_id, subject in (
+            ("https://id.example", "files", "First"),
+            ("https://other.example", "files", "first"),
+            ("https://id.example", "other", "first"),
+        ):
+            with self.subTest(issuer=issuer, client_id=client_id, subject=subject):
+                self.provider.issuer, self.provider.client_id = issuer, client_id
+                await self.restart()
+                _, profile = await self.member(subject)
+                self.assertEqual(profile["locations"], [])
+        users = (await self.admin.get(USERS)).json()["users"]
+        self.assertEqual(len({user["id"] for user in users}), 4)
+
+    async def test_closing_registration_keeps_existing_grants_and_denies_new_people(
+        self,
+    ):
+        await self.member()
+        original = await self.account()
+        self.assertEqual((await self.edit(original, grants=[FOLDER])).status_code, 200)
+        self.app = self.make("both", OIDC_WRITERS="[]", OIDC_READERS="[]")
+        _, profile = await self.member()
+        self.assertEqual([loc["kind"] for loc in profile["locations"]], ["folder"])
+        stranger = await self.client(self.app)
+        self.provider.finish.return_value = ({"sub": "stranger"}, None)
+        result = await stranger.get("/auth/callback")
+        self.assertEqual(result.headers["location"], "/?signin=failed")
+
+    async def test_registered_account_never_inherits_global_role_or_bypasses_disable(
+        self,
+    ):
+        await self.member()
+        self.app = self.make("both", OIDC_WRITERS='["first"]')
+        member, profile = await self.member()
+        self.assertEqual(profile["locations"], [])
+        self.admin = await self.client(self.app)
+        await self.login(self.admin)
+        result = await self.edit(await self.account(), enabled=False)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual((await member.get(FILES)).status_code, 401)
+        denied = await member.get("/auth/callback")
+        self.assertEqual(denied.headers["location"], "/?signin=failed")

@@ -60,6 +60,14 @@ def subjects(name: str) -> set[str]:
     return set(values)
 
 
+def display_name(claims: dict) -> str:
+    for field in ("preferred_username", "name"):
+        value = claims.get(field)
+        if isinstance(value, str) and value.isprintable() and value.strip():
+            return value.strip()[:100]
+    return "OpenID user"
+
+
 @dataclass
 class Session:
     user: str
@@ -73,6 +81,7 @@ class Session:
     sid: str = ""
     account_id: str = ""
     grants: tuple[Grant, ...] = ()
+    global_role: bool = False
 
     @property
     def admin(self) -> bool:
@@ -108,16 +117,25 @@ class Auth:
                 or not self.username.isprintable()
             ):
                 raise ValueError("Check local login configuration")
-            self.accounts = Accounts(directory, self.username)
+        self.accounts = Accounts(
+            directory, self.username if self.mode != "oidc" else None
+        )
         if self.mode != "local":
             from openid_tool import config_from_env
 
             self.provider = config_from_env()
+            registration = os.getenv("OIDC_AUTO_REGISTER", "false")
+            if registration not in {"true", "false"}:
+                raise ValueError("Set OIDC_AUTO_REGISTER to true or false")
+            self.auto_register = registration == "true"
             self.writers = subjects("OIDC_WRITERS")
             self.readers = subjects("OIDC_READERS")
             if (
                 self.provider is None
-                or not (self.writers or self.readers)
+                or (
+                    self.mode == "oidc"
+                    and not (self.writers or self.readers or self.auto_register)
+                )
                 or self.writers.intersection(self.readers)
             ):
                 raise ValueError(
@@ -183,6 +201,9 @@ class Auth:
             sid,
             account.id if account else "",
             account.grants if account else (),
+            global_role=bool(sub)
+            and account is None
+            and (sub in self.writers or sub in self.readers),
         )
         with self.lock:
             self.sessions.pop(session_key(request), None)
@@ -204,12 +225,14 @@ class Auth:
         finally:
             self.verify_lock.release()
 
-    def revoke_local(self, key: str) -> None:
+    def revoke_account(self, key: str) -> None:
+        # The bootstrap admin has no managed account ID. Environment-defined
+        # OpenID roles also lack an ID and have their own logout mechanism.
         with self.lock:
             self.sessions = {
                 k: s
                 for k, s in self.sessions.items()
-                if not s.local or s.account_id != key
+                if s.account_id != key or (not key and not s.admin)
             }
 
     def local(
@@ -259,7 +282,7 @@ class Auth:
                         output.flush()
                         os.fsync(output.fileno())
                     temp.replace(self.file)
-                self.revoke_local(current.account_id)
+                self.revoke_account(current.account_id)
                 audit("password.changed", current.user)
             self.issue(
                 request,
@@ -304,25 +327,45 @@ class Auth:
             self.throttle(request)
             try:
                 claims, link = self.provider.finish(request)
-                sub = claims["sub"]
-                if link is not None or sub not in (self.writers | self.readers):
-                    raise OIDCError
-                response = RedirectResponse("/", 303)
-                label = claims.get("preferred_username")
+                sub = claims.get("sub")
                 if (
-                    not isinstance(label, str)
-                    or not label.isprintable()
-                    or not label.strip()
+                    link is not None
+                    or not isinstance(sub, str)
+                    or not sub.isascii()
+                    or not sub.isprintable()
+                    or not sub.strip()
+                    or len(sub) > 255
                 ):
-                    label = "OpenID user"
-                self.issue(
-                    request,
-                    response,
-                    label,
-                    sub in self.writers,
-                    sub,
-                    claims.get("sid", ""),
-                )
+                    raise OIDCError
+                listed = sub in self.writers or sub in self.readers
+                label = display_name(claims)
+                response = RedirectResponse("/", 303)
+                # Complete external verification before taking this lock. Keep
+                # lookup and session issuance atomic with admin revocations.
+                with self.verify_lock:
+                    account, created = self.accounts.openid(
+                        self.provider.issuer,
+                        self.provider.client_id,
+                        sub,
+                        label,
+                        register=self.auto_register and not listed,
+                    )
+                    if account:
+                        if not account.enabled:
+                            raise OIDCError
+                        if created:
+                            audit("oidc.registered", path=account.id)
+                    elif not listed:
+                        raise OIDCError
+                    self.issue(
+                        request,
+                        response,
+                        account.username if account else label,
+                        sub in self.writers,
+                        sub,
+                        claims.get("sid", ""),
+                        account,
+                    )
             except OIDCError:
                 audit("oidc.denied")
                 response = RedirectResponse("/?signin=failed", 303)

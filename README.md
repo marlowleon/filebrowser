@@ -5,7 +5,7 @@ A self-hosted browser for local files and mounted network shares. The web app se
 - Browse folders, search names recursively, upload by drag and drop, download, rename, move, create folders and delete files or empty folders.
 - Preview common images and small text files. Download other formats, including PDFs, as attachments.
 - Switch locations and search each one independently. Each location has its own stars, recent activity and scan history for each account.
-- Manage local accounts and give each one read or edit access to selected shares and folders. OpenID Connect roles can run alongside local accounts.
+- Let people register with OpenID Connect alongside local accounts. Assign read or edit access to selected shares and folders per user.
 - Switch between light, dark and device themes at sign-in or under **Theme** in the sidebar. The default follows your device. Your choice is saved in this browser.
 
 ## Start with local login
@@ -49,7 +49,9 @@ Use **Edit** to change access. Remove a local folder with the **×** control or 
 
 The app stores local account records, Argon2id password hashes and access assignments in `private/auth/accounts.db`. Keep this directory private and back it up with the other authentication files. A local folder grant checks its path and filesystem identity on access. If you move or replace the folder, remove the old grant, save the change, then grant the intended folder. Revoke grants before changing storage or reusing a share ID. Filesystems without creation timestamps rely on device and inode checks, which can be reused.
 
-OpenID Connect accounts keep their separate environment-defined roles. An OpenID display name matching the administrator or another local username confers no local account permissions.
+For automatic OpenID registration, set `AUTH_MODE=both` and `OIDC_AUTO_REGISTER=true` with a configured provider. Leave the two global role lists empty for per-user permissions. Have the person choose **Continue with OpenID** once. After successful authentication their account appears in **Users** with no file access. Choose **Refresh users** if the panel was already open.
+
+Choose **Edit**, verify the exact issuer and subject with the identity provider, then assign folders and shares. Users sign in again after a permission change. Display names can be identical across accounts. OpenID accounts have no local password. **Disable** blocks future sign-ins. **Delete** removes the grants and allows a fresh registration while automatic registration is enabled.
 
 ## Smart Scan
 
@@ -77,6 +79,7 @@ Edit `.env`, then apply changes with `docker compose up -d --force-recreate --wa
 | `RUN_UID`, `RUN_GID` | Same non-root numeric user and group for both containers. Setup uses the invoking account. |
 | `MAX_UPLOAD_MIB` | Per-file upload limit. Defaults to 1,024 MiB. The service also reserves 256 MiB of free space. |
 | `AUTH_MODE` | `local`, `oidc` or `both`. Local is the default. |
+| `OIDC_AUTO_REGISTER` | Set to `true` to register new OpenID identities with no initial file access. The default `false` stops new registrations. Existing managed identities retain their access until disabled or deleted. |
 | `LOCAL_USERNAME` | The local administrator. Reserve a unique name for this account. Changing it also changes its personal library identity. |
 
 ### Choose where files are stored
@@ -92,7 +95,7 @@ Set `DATA_DIR` or `DATA_VOLUME` in `.env` to choose the primary storage for uplo
 
 Relative paths start at the project directory. For a drive or share, mount it on the Docker host first. Select an existing subfolder that exists only on that drive so an absent mount cannot redirect writes to the host disk. Confirm the filesystem supports Linux atomic no-replace rename. For a [Docker volume](https://docs.docker.com/reference/compose-file/volumes/#external), use the exact name shown by `docker volume ls`. Compose requires the volume to exist and leaves ownership and contents intact.
 
-Grant `RUN_UID` and `RUN_GID` access to the chosen storage. The source must be writable for uploads and scanning. Keep application code, credentials, databases and system directories outside the shared root. The administrator and configured OpenID readers and writers can browse the primary root. Managed local users see only assigned subfolders.
+Grant `RUN_UID` and `RUN_GID` access to the chosen storage. The source must be writable for uploads and scanning. Keep application code, credentials, databases and system directories outside the shared root. The administrator and configured global OpenID readers and writers can browse the primary root. Managed users see only assigned subfolders.
 
 Apply the change from the project directory. This signs out active sessions.
 
@@ -112,7 +115,8 @@ FILE_LOCATIONS='[{"id":"team","label":"Team","filesystem":"cifs","source":"//nas
 ```
 
 - Each `id` selects a direct child of `LOCATIONS_DIR`. Use 1–64 lowercase letters, digits, underscores or hyphens, starting with a letter or digit. Keep IDs and display labels unique. The ID `local` is reserved. Use a new ID when replacing a share to avoid inheriting old history. Up to 128 extra locations are supported.
-- Extra locations default to read-only for the administrator and configured OpenID accounts. Set `local_only` to `true` to exclude OpenID accounts. Managed local users always require an explicit grant. Set `writable` to `true` to allow writers to make changes where the server permits. All requests to an SMB share use its host mount credentials. Enforce server permissions there, including access to trash by other SMB clients.
+- Extra locations default to read-only for the administrator and global OpenID roles. Set `writable` to `true` to allow writers to make changes where the server permits. All requests to an SMB share use its host mount credentials. Enforce server permissions there, including access to trash by other SMB clients.
+- For shares you want to assign individually, add `"require_grant":true` to each entry. The administrator can assign these shares to managed local and OpenID users. Global OpenID roles cannot access them. Use `"local_only":true` to exclude all OpenID accounts, including those with previous assignments. Managed accounts always require a grant.
 - For a network share, specify both `filesystem` (`cifs`, `smb3`, `nfs` or `nfs4`) and the exact `source` as mounted. Check with `findmnt --mountpoint /srv/filebrowser-shares/team -o FSTYPE,SOURCE`. These checks prevent writes into a missing mount's local directory or a different export. Leaving both fields out allows ordinary directories.
 - The web container receives the parent directory at `/shares` with one-way mount propagation (`rslave`). Use a host filesystem with shared propagation so newly mounted shares reach the running service. Keep host credentials, app state and unrelated mounts outside this directory. The scanner has no access to it.
 - After sign-in, choose **Local files** above the file list or use **Location** in the sidebar. Choose a share before uploading or scanning. **Save to** chooses a folder within that location. Moves, search, stars and history stay within one location. If a share is unavailable, choose **Retry** after restoring the host mount, or switch back to **Local files**.
@@ -121,7 +125,7 @@ FILE_LOCATIONS='[{"id":"team","label":"Team","filesystem":"cifs","source":"//nas
 
 The public checkout is fully usable in local mode. OpenID requires the separately maintained **private FastAPI OpenID tool**. Install its reviewed `openid_tool.py` on the Docker host and give the service user read permission. Compose mounts just this file read-only. The default path points to an empty module for local mode. The web image already includes the Python dependencies. Recreate the web container after updating the helper.
 
-Use a confidential authorization-code client with PKCE S256, a signing key, HTTPS discovery and `openid profile email` scopes. The helper requires provider endpoints on the same HTTPS authority as the issuer. Register the exact callback `https://files.example.org:5555/auth/callback`, the root URL including the trailing slash for post-logout redirects and, if supported, `https://files.example.org:5555/auth/logout/backchannel` for signed logout events. Substitute your actual HTTPS origin.
+Use a confidential authorization-code client with PKCE S256, a signing key, HTTPS discovery and `openid profile email` scopes. The helper requires provider endpoints on the same HTTPS authority as the issuer. Use `https://files.example.org:5555/auth/oidc` for automatic sign-in. Register the exact callback `https://files.example.org:5555/auth/callback`, the root URL including the trailing slash for post-logout redirects and, if supported, `https://files.example.org:5555/auth/logout/backchannel` for signed logout events. Substitute your actual HTTPS origin.
 
 ```dotenv
 APP_URL=https://files.example.org:5555
@@ -130,12 +134,17 @@ OIDC_TOOL_PATH=../tools/openid/openid_tool.py
 OIDC_ISSUER=https://id.example.org/application/o/files/
 OIDC_CLIENT_ID=replace-with-client-id
 OIDC_CLIENT_SECRET='replace-with-client-secret'
-OIDC_WRITERS='["subject-identifier-for-editor"]'
-OIDC_READERS='["subject-identifier-for-reviewer"]'
+OIDC_AUTO_REGISTER=true
+OIDC_WRITERS=[]
+OIDC_READERS=[]
 OIDC_ADMIN_REQUIRED_ACR=
 ```
 
-Use exact case-sensitive `sub` values from the trusted issuer. Each subject belongs in only one list. Readers can browse, download and manage personal stars. Writers can also modify shared data and save scans. Unlisted users are denied. An email address or matching username cannot grant access. The optional ACR applies to all OpenID sign-ins.
+Filebrowser recognizes a registered identity by the exact issuer, client ID and case-sensitive `sub` claim. Changing any of these creates a separate identity. A matching name or email address never grants access. The optional ACR applies to all OpenID sign-ins. Restrict who can authenticate for this application in your provider.
+
+The optional `OIDC_READERS` and `OIDC_WRITERS` JSON arrays grant **global roles** to specific subjects, for example `OIDC_READERS='["subject-identifier-for-reviewer"]'`. Each subject belongs in only one list. These roles cover the entire primary root and all shares open to OpenID. Writers can also modify writable locations. Listed identities use these roles without automatic registration. An existing managed record takes precedence, including its disabled status. Remove a subject from the lists before deleting a managed record.
+
+With empty lists and automatic registration off, `both` keeps local login available and rejects unknown OpenID users. In `oidc` mode, configure at least one global role or enable registration. The local administrator needs `both` or `local` to manage assignments.
 
 Test provider sign-in, sign-out and permissions in a separate browser while `both` is active. Switch to `oidc` to disable password endpoints. To recover access, a host operator can restore `AUTH_MODE=local` and recreate the web service with a working local hash. If the password is lost, stop the web service, move the hash and any old bootstrap file to secure offline storage, then rerun setup to issue a fresh password.
 

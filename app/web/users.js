@@ -13,6 +13,39 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
   panel.content.append(toolbar, notice, list);
   let users = [], locations = [];
 
+  function allowedLocations(account) {
+    return account?.oidc ? locations.filter((item) => !item.localOnly) : locations;
+  }
+
+  function allowedGrants(account) {
+    if (!account.oidc) return account.grants;
+    const restricted = new Set(locations.filter((item) => item.localOnly).map((item) => item.id));
+    return account.grants.filter((grant) => !restricted.has(grant.location));
+  }
+
+  // A display name can be reused by another person. Never identify accounts by name.
+  function openIDDetails(account) {
+    const details = el("section", "openIDDetails");
+    const heading = el("h3", "", "OpenID identity");
+    heading.prepend(glyph("shield-check"));
+    const values = el("dl");
+    for (const [label, text] of [
+      ["Display name", account.username],
+      ["Issuer", account.oidc.issuer],
+      ["Subject", account.oidc.subject],
+    ]) {
+      const value = el("dd");
+      value.append(el("bdi", "", text));
+      values.append(el("dt", "", label), value);
+    }
+    details.append(
+      heading,
+      values,
+      el("small", "", "Display names can match. Verify the issuer and subject with your identity provider."),
+    );
+    return details;
+  }
+
   function searchField(label) {
     const field = el("label", "search");
     const input = el("input");
@@ -50,29 +83,48 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
   function display() {
     list.replaceChildren();
     const term = search.input.value.trim().toLowerCase();
-    const matches = users.filter((u) => u.username.toLowerCase().includes(term));
+    const matches = users.filter((u) =>
+      [u.username, u.oidc ? "OpenID" : "Local", u.oidc?.issuer, u.oidc?.subject].some(
+        (value) => value?.toLowerCase().includes(term),
+      ),
+    );
     matches.sort((a, b) => a.username.localeCompare(b.username, undefined, { numeric: true }));
     for (const account of matches) {
-      const { username, grants, enabled } = account;
+      const { username, oidc, enabled } = account;
       const row = el("div", "userRow");
       row.setAttribute("role", "group");
-      row.setAttribute("aria-label", username);
+      row.setAttribute("aria-label", oidc ? username + " · OpenID · " + oidc.subject : username);
       const details = el("div", "userDetails");
-      const count = grants.length;
-      details.append(
+      const count = allowedGrants(account).length;
+      const name = el("div", "userName");
+      name.append(
         el("bdi", "ellipsis", username),
-        el("small", "", !count ? "No file access" : count === 1 ? "1 location" : count + " locations"),
+        el("span", oidc ? "userSource external" : "userSource", oidc ? "OpenID" : "Local"),
       );
+      const meta = el("small", "userMeta");
+      if (oidc) {
+        const chars = [...oidc.subject];
+        const short = chars.length > 14
+          ? chars.slice(0, 5).join("") + "…" + chars.slice(-6).join("")
+          : oidc.subject;
+        const subject = el("bdi", "subjectPreview", short);
+        subject.title = oidc.subject;
+        meta.append(subject);
+      }
+      meta.append(el("span", "", !count ? "No file access" : count === 1 ? "1 location" : count + " locations"));
+      details.append(name, meta);
       const actions = el("div", "userActions");
       const toggle = enabled ? "Disable" : "Enable";
-      actions.append(
-        button("Edit", "pencil", () => edit(account), ""),
+      actions.append(button("Edit", "pencil", () => edit(account), ""));
+      if (!oidc) actions.append(
         button("Reset password for " + username, "key-round", () => reset(account), "plain square", true),
+      );
+      actions.append(
         button(toggle + " " + username, enabled ? "lock-keyhole" : "check", () => confirm(account, toggle), "plain square", true),
         button("Delete " + username, "trash-2", () => confirm(account, "Delete"), "plain square remove", true),
       );
       row.append(
-        el("span", "userAvatar", username[0].toUpperCase()),
+        el("span", "userAvatar", ([...username][0] || "?").toUpperCase()),
         details,
         el("span", enabled ? "userStatus enabled" : "userStatus", enabled ? "Enabled" : "Disabled"),
         actions,
@@ -86,7 +138,7 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
       empty.append(
         mark,
         el("strong", "", users.length ? "No matching users" : "No users added yet"),
-        el("span", "", users.length ? "Try another username." : "Add a user to share folders and network locations."),
+        el("span", "", users.length ? "Try a name, issuer or subject." : "Add a local user to share folders and network locations."),
       );
       list.append(empty);
     }
@@ -94,8 +146,8 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
 
   // The revision sent by the server is required for every account change.
   function fields(account) {
-    const { id, revision, username, enabled, grants } = account;
-    return { id, revision, username, enabled, grants };
+    const { id, revision, username, enabled } = account;
+    return { id, revision, username, enabled, grants: allowedGrants(account) };
   }
 
   function submit(editor, label, payload, message, { danger = false, remove = false } = {}) {
@@ -134,9 +186,14 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
   }
 
   function confirm(account, action) {
-    const { id, revision, username } = account;
+    const { id, revision, username, oidc } = account;
     const editor = modal(action + " user?", "userConfirm");
-    const question = {
+    if (oidc) editor.content.append(openIDDetails(account));
+    const question = oidc ? {
+      Delete: "Deleting removes this account and its assignments. The user can register again if registration is open. Disable the account to block future sign-ins.",
+      Disable: "Block OpenID sign-in for this account until you enable it again? Its folder and share assignments will be kept.",
+      Enable: "Allow this OpenID account to sign in again with its assigned access?",
+    } : {
       Delete: "Delete “" + username + "” and remove their access? Their files will remain in place.",
       Disable: "Disable “" + username + "”? They won’t be able to sign in until you enable the account.",
       Enable: "Allow “" + username + "” to sign in with their assigned access?",
@@ -181,6 +238,7 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
   }
 
   function reset(account) {
+    if (account.oidc) return;
     const editor = modal("Reset password", "userReset");
     editor.content.append(el("p", "", "Set a new password for “" + account.username + "”."));
     const password = passwords(editor);
@@ -188,15 +246,21 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
   }
 
   function edit(account) {
-    const editor = modal(account ? "Edit user" : "Add user", "userEditor");
+    const editor = modal(account ? "Edit user" : "Add local user", "userEditor");
     const { content } = editor;
     const identity = el("div", "userIdentity");
-    const username = inputField(identity, "Username", "text", "username");
-    username.value = account?.username || "";
-    username.readOnly = !!account;
-    username.autocapitalize = "none";
-    username.spellcheck = false;
-    username.maxLength = 64;
+    let username;
+    if (account?.oidc) {
+      content.append(openIDDetails(account));
+      identity.append(el("small", "", "Disable this account to block OpenID sign-in."));
+    } else {
+      username = inputField(identity, "Username", "text", "username");
+      username.value = account?.username || "";
+      username.readOnly = !!account;
+      username.autocapitalize = "none";
+      username.spellcheck = false;
+      username.maxLength = 64;
+    }
     const state = el("label", "userToggle");
     const enabled = el("input");
     enabled.type = "checkbox";
@@ -206,9 +270,9 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
     identity.append(state);
     content.append(identity);
     const password = account ? null : passwords(editor);
-    const access = permissions(editor, account?.grants || []);
+    const access = permissions(editor, account ? allowedGrants(account) : [], allowedLocations(account));
     submit(editor, account ? "Save changes" : "Create user", () => {
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(username.value)) {
+      if (!account && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(username.value)) {
         username.focus();
         throw new Error("Start with a letter or number. Use up to 64 letters, numbers, dots, underscores or hyphens.");
       }
@@ -220,10 +284,10 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
     }, account ? "Changes saved." : "User added.");
   }
 
-  function permissions({ content, foot }, grants) {
-    const local = locations.find((item) => item.id === "local");
+  function permissions({ content, foot }, grants, available) {
+    const local = available.find((item) => item.id === "local");
     const folders = grants.filter((g) => g.location === "local").map((g) => ({ ...g }));
-    const shares = locations.filter((item) => item.id !== "local");
+    const shares = available.filter((item) => item.id !== "local");
     const selected = new Map();
     for (const grant of grants) {
       if (grant.location === "local") continue;

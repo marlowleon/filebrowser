@@ -21,6 +21,11 @@
   color: var(--muted);
   line-height: 1.6;
 }
+#noAccess #registeredAccount {
+  margin: 0;
+  font-weight: 560;
+  color: var(--highlight);
+}
 
 dialog.usersPanel,
 dialog.userEditor {
@@ -128,8 +133,34 @@ dialog.userEditor {
   flex: 1;
   font-weight: 590;
 }
-.userDetails small {
-  margin-top: 4px;
+.userName,
+.userMeta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.userSource {
+  flex-shrink: 0;
+  padding: 3px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 580;
+  color: var(--secondary);
+  background: var(--track);
+}
+.userSource.external {
+  color: var(--highlight);
+  background: var(--tint);
+}
+.userMeta {
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  margin-top: 5px;
+}
+.subjectPreview {
+  white-space: pre-wrap;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
 }
 .userStatus {
   font-size: 12px;
@@ -173,12 +204,62 @@ button.remove:hover {
   gap: 24px;
   align-items: flex-end;
 }
+.openIDDetails {
+  padding: 14px;
+  margin-bottom: 16px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.openIDDetails h3 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  color: var(--highlight);
+}
+.openIDDetails dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 9px 16px;
+  margin: 14px 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.openIDDetails dt {
+  color: var(--secondary);
+  font-weight: 560;
+}
+.openIDDetails dd {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.openIDDetails dd:not(:first-of-type) {
+  font-family: ui-monospace, monospace;
+  word-break: break-all;
+}
+.openIDDetails small,
+.userIdentity small {
+  line-height: 1.5;
+}
+.openIDDetails + .userIdentity {
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.openIDDetails + .userIdentity .userToggle {
+  margin: 0;
+}
 .userIdentity label:first-child {
   flex: 1;
   min-width: 0;
 }
 .userEditor label.userToggle {
   display: flex;
+  flex-shrink: 0;
+  white-space: nowrap;
   align-items: center;
   height: 43px;
   gap: 7px;
@@ -332,6 +413,13 @@ button.remove:hover {
   }
 }
 @media (max-width: 390px) {
+  .openIDDetails dl {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+  .openIDDetails dt:not(:first-child) {
+    margin-top: 5px;
+  }
   .grantRow > .icon {
     display: none;
   }

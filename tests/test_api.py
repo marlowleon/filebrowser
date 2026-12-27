@@ -119,7 +119,8 @@ class ApiTest(ApiFixture):
             {"LAN_LOGIN_IP": "192.0.2.5"},
             {"LAN_LOGIN_IP": "192.168.1.10:80"},
             {"mode": "oidc", "OIDC_WRITERS": '["reader"]'},
-            {"mode": "both", "OIDC_WRITERS": "[]", "OIDC_READERS": "[]"},
+            {"mode": "oidc", "OIDC_WRITERS": "[]", "OIDC_READERS": "[]"},
+            {"mode": "both", "OIDC_AUTO_REGISTER": "yes"},
             {"mode": "oidc", "OIDC_READERS": '"reader"'},
         ):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
@@ -288,6 +289,46 @@ class ApiTest(ApiFixture):
             self.assertEqual(response.status_code, status)
         self.assertEqual(list(self.root.iterdir()), [])
 
+    async def test_both_without_registration_or_roles_preserves_local_access(self):
+        app = self.make("both", OIDC_WRITERS="[]", OIDC_READERS="[]")
+        admin, member = await self.client(app), await self.client(app)
+        self.assertTrue((await self.login(admin))["admin"])
+        self.provider.finish.return_value = ({"sub": "unknown"}, None)
+        callback = await member.get("/auth/callback")
+        self.assertEqual(callback.headers["location"], "/?signin=failed")
+        self.assertEqual((await member.get(FILES)).status_code, 401)
+        self.assertEqual((await admin.get("/api/admin/users")).json()["users"], [])
+
+    async def test_auto_registration_requires_a_verified_unlinked_subject(self):
+        app = self.make("both", OIDC_AUTO_REGISTER="true")
+        admin, member = await self.client(app), await self.client(app)
+        await self.login(admin)
+        for subject, link in (
+            ("a", "link"),
+            ("", None),
+            (None, None),
+            ("x" * 256, None),
+        ):
+            self.provider.finish.return_value = ({"sub": subject}, link)
+            result = await member.get("/auth/callback")
+            self.assertEqual(result.headers["location"], "/?signin=failed")
+        self.provider.finish.side_effect = ProviderError()
+        result = await member.get("/auth/callback")
+        self.assertEqual(result.headers["location"], "/?signin=failed")
+        self.assertEqual((await member.get(FILES)).status_code, 401)
+        self.assertEqual((await admin.get("/api/admin/users")).json()["users"], [])
+
+    async def test_named_openid_roles_remain_separate_from_auto_registration(self):
+        app = self.make("both", OIDC_AUTO_REGISTER="true")
+        admin = await self.client(app)
+        await self.login(admin)
+        for subject in ("reader", "writer"):
+            member = await self.client(app)
+            profile = await self.login(member, subject)
+            self.assertEqual(profile["locations"][0]["id"], "local")
+            self.assertEqual(profile["write"], subject == "writer")
+        self.assertEqual((await admin.get("/api/admin/users")).json()["users"], [])
+
     async def test_oidc_denies_unlisted_subjects_links_and_local_passwords(self):
         (self.state / "hash").unlink()
         client = await self.client(self.make("oidc"))
@@ -385,6 +426,7 @@ class ApiTest(ApiFixture):
             [{**TEAM, "id": "../auth"}],
             [{**TEAM, "writable": "false"}],
             [{**TEAM, "local_only": 1}],
+            [{**TEAM, "require_grant": "false"}],
             [{**TEAM, "source": "//nas.example/team"}],
             [{**TEAM, "filesystem": "unknown"}],
         ):

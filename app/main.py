@@ -297,7 +297,7 @@ def create_app(
         return {
             "users": auth.accounts.users(),
             "locations": [
-                access.profile(session)
+                {**access.profile(session), "localOnly": access.location.local_only}
                 for access in accessible(roots, session).values()
             ],
         }
@@ -314,8 +314,11 @@ def create_app(
         if not required <= fields.keys() or fields.keys() - required - {"password"}:
             raise HTTPException(400, "Invalid user settings.")
         previous = auth.accounts.existing(fields) if editing else None
+        oidc = bool(previous and previous.issuer)
+        if oidc and "password" in fields:
+            raise HTTPException(400, "OpenID accounts cannot have local passwords.")
         grants = validate_grants(
-            fields["grants"], roots, previous.grants if previous else ()
+            fields["grants"], roots, previous.grants if previous else (), oidc=oidc
         )
         with auth.credential_check():
             recheck(request)
@@ -326,7 +329,7 @@ def create_app(
             key = auth.accounts.create_or_update(
                 fields["username"], fields["enabled"], hashed, grants, previous
             )
-            auth.revoke_local(key)
+            auth.revoke_account(key)
         actor = request.state.session.user
         if not previous:
             audit("user.created", actor, key)
@@ -350,7 +353,7 @@ def create_app(
             recheck(request)
             previous = auth.accounts.existing(fields)
             auth.accounts.delete(previous)
-            auth.revoke_local(previous.id)
+            auth.revoke_account(previous.id)
         audit("user.deleted", request.state.session.user, previous.id)
         return {"ok": True}
 

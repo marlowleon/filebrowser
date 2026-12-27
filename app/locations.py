@@ -57,6 +57,7 @@ class Location:
     local_only: bool = False
     filesystem: str = ""
     source: str = ""
+    require_grant: bool = False
     slots: threading.BoundedSemaphore = field(
         default_factory=lambda: threading.BoundedSemaphore(6), init=False
     )
@@ -109,12 +110,14 @@ def locations(root: Path, state: Path, shares: Path) -> dict[str, Location]:
             "label",
             "writable",
             "local_only",
+            "require_grant",
             "filesystem",
             "source",
         }:
             raise ValueError("Invalid location configuration.")
         key, label = item.get("id"), item.get("label")
         writable, private = item.get("writable", False), item.get("local_only", False)
+        require_grant = item.get("require_grant", False)
         filesystem, source = item.get("filesystem", ""), item.get("source", "")
         if (
             not isinstance(key, str)
@@ -127,6 +130,7 @@ def locations(root: Path, state: Path, shares: Path) -> dict[str, Location]:
             or any(loc.label.casefold() == label.casefold() for loc in result.values())
             or type(writable) is not bool
             or type(private) is not bool
+            or type(require_grant) is not bool
             or filesystem not in ("", "cifs", "nfs", "nfs4", "smb3")
             or not isinstance(source, str)
             or (source and (not filesystem or not source.isprintable()))
@@ -141,6 +145,7 @@ def locations(root: Path, state: Path, shares: Path) -> dict[str, Location]:
             private,
             filesystem,
             source,
+            require_grant,
         )
     return result
 
@@ -192,13 +197,21 @@ class Access:
 def accessible(roots: dict[str, Location], session: Session) -> dict[str, Access]:
     if session.admin:
         return {key: Access(root) for key, root in roots.items()}
-    if not session.local:
-        # Existing OpenID roles are configured separately in the environment.
-        return {key: Access(root) for key, root in roots.items() if not root.local_only}
+    if session.global_role:
+        # Only explicit environment roles get a view of the whole library.
+        return {
+            key: Access(root)
+            for key, root in roots.items()
+            if not root.local_only and not root.require_grant
+        }
     result = {}
     for grant in session.grants:
         root = roots.get(grant.location)
-        if not root or (root.id == "local") != bool(grant.path):
+        if (
+            not root
+            or (root.local_only and not session.local)
+            or (root.id == "local") != bool(grant.path)
+        ):
             continue
         if root.source and grant.identity != root.export:
             continue
@@ -208,7 +221,11 @@ def accessible(roots: dict[str, Location], session: Session) -> dict[str, Access
 
 
 def validate_grants(
-    entries: object, roots: dict[str, Location], previous: tuple[Grant, ...]
+    entries: object,
+    roots: dict[str, Location],
+    previous: tuple[Grant, ...],
+    *,
+    oidc: bool = False,
 ) -> tuple[Grant, ...]:
     """Validate a complete replacement without silently rebinding existing grants."""
     if not isinstance(entries, list) or len(entries) > 256:
@@ -249,7 +266,7 @@ def validate_grants(
             grants.append(old)
             continue
         root = roots.get(key)
-        if not root or (key == "local") != bool(path):
+        if not root or (oidc and root.local_only) or (key == "local") != bool(path):
             raise HTTPException(400, "Choose a local subfolder or a whole share.")
         if writable and not root.writable:
             raise HTTPException(400, "This share is read only.")

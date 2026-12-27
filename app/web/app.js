@@ -1060,14 +1060,15 @@ async function boot() {
   $("login").hidden = true;
   $("workspace").hidden = false;
   $("username").textContent = user.name;
-  $("avatar").textContent = user.name[0].toUpperCase();
+  $("avatar").textContent = ([...user.name][0] || "?").toUpperCase();
+  const first = user.locations[0];
   $("accountType").textContent = user.admin
     ? "Administrator"
-    : (user.local ? "Local account" : "OpenID") + (user.write ? "" : " · Read only");
+    : (user.local ? "Local account" : "OpenID") + (first && !user.write ? " · Read only" : "");
   $("manageUsers").hidden = !user.admin;
-  const first = user.locations[0];
   $("workspace").classList.toggle("noLocations", !first);
   $("noAccess").hidden = !!first;
+  $("registeredAccount").hidden = !!first || user.local || user.admin;
   if (!first) {
     ready = false;
     drive = undefined;

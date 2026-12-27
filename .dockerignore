@@ -1,0 +1,9 @@
+**
+!app/
+!app/**/*.py
+!app/web/
+!app/web/**
+!requirements.txt
+!scan.txt
+!tests/
+!tests/*.py

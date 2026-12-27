@@ -1,0 +1,87 @@
+name: filebrowser
+x-security: &security
+  user: "${RUN_UID:-1000}:${RUN_GID:-1000}"
+  restart: unless-stopped
+  read_only: true
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 128
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "5"
+services:
+  scan:
+    <<: *security
+    build:
+      context: .
+      target: scan
+    network_mode: none
+    cpus: 2
+    mem_limit: 1536m
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777"]
+    volumes:
+      - type: bind
+        source: ./private/socket
+        target: /run/scan
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import stat,os; assert stat.S_ISSOCK(os.stat('/run/scan/worker.sock').st_mode)"]
+      interval: 30s
+      start_period: 12s
+      start_interval: 2s
+      timeout: 5s
+  filebrowser:
+    <<: *security
+    build:
+      context: .
+      target: web
+    environment:
+      APP_URL: ${APP_URL:?Run setup.sh first}
+      AUTH_MODE: ${AUTH_MODE:?Set AUTH_MODE}
+      LOCAL_USERNAME: ${LOCAL_USERNAME:-admin}
+      MAX_UPLOAD_MIB: ${MAX_UPLOAD_MIB:-1024}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_ADMIN_REQUIRED_ACR: ${OIDC_ADMIN_REQUIRED_ACR:-}
+      OIDC_WRITERS: ${OIDC_WRITERS:-[]}
+      OIDC_READERS: ${OIDC_READERS:-[]}
+    ports: ["${BIND_IP:-127.0.0.1}:5555:8443"]
+    cpus: 2
+    mem_limit: 768m
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777"]
+    volumes:
+      - type: bind
+        source: ${DATA_DIR:-./files}
+        target: /files
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./private/socket
+        target: /run/scan
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./private/tls
+        target: /tls
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./private/auth
+        target: /auth
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${OIDC_TOOL_PATH:-./app/__init__.py}
+        target: /opt/oidc/openid_tool.py
+        read_only: true
+        bind: {create_host_path: false}
+    depends_on:
+      scan: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import http.client as h,ssl; c=h.HTTPSConnection('127.0.0.1',8443,context=ssl._create_unverified_context(),timeout=3); c.request('GET','/healthz'); assert c.getresponse().status == 200"]
+      interval: 30s
+      start_period: 12s
+      start_interval: 2s
+      timeout: 5s

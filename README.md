@@ -1,0 +1,106 @@
+# filebrowser
+
+A self-hosted browser for one shared file tree. The web app serves HTTPS on port 5555. A separate offline worker turns photos into documents. This project is an independent Python implementation inspired by [File Browser](https://github.com/filebrowser/filebrowser). It uses its own API, configuration and identity store.
+
+- Browse folders, search names recursively, upload by drag and drop, download, rename, move, create folders and delete files or empty folders.
+- Preview common images and small text files. Download other formats, including PDFs, as attachments.
+- Keep personal starred items, recent activity and a history of scans. All authorized accounts see the **same files**.
+- Use a local administrator, OpenID Connect with reader and writer roles, or both.
+
+## Start with local login
+
+Use a Linux Docker host with Docker Compose v2.24 or newer, Python 3, OpenSSL and a normal user who can run Docker. Run the following from the project directory.
+
+```sh
+./setup.sh 127.0.0.1
+docker compose up -d --wait
+cat private/initial-password
+```
+
+Open [https://127.0.0.1:5555](https://127.0.0.1:5555) on that host. For LAN access, supply the host's LAN IPv4 address to the first setup instead of loopback and open the corresponding HTTPS address. The service listens only on the selected host address. Restrict Docker-published ports to trusted clients at the network boundary.
+
+Setup creates an untracked `.env`, the `private/` directory and a dedicated `files/` directory with four empty folders. It preserves existing configuration and credentials on subsequent runs. Run it from a trusted checkout. Keep `.env` and `private/` accessible only to the service operator.
+
+**First sign-in** — The username is `admin` unless changed in `.env`. Read the random password on the server. Use the account menu to change it, verify the new login and remove `private/initial-password`. The running web container sees the Argon2id hash, not this bootstrap file.
+
+**TLS** — Setup issues a one-year self-signed certificate for the supplied IP. Verify the SHA-256 fingerprint printed by setup through a trusted channel. Use a certificate from an authority your devices trust before handling sensitive documents. Replace `private/tls/cert.pem` (full chain) and `private/tls/key.pem` (protected unencrypted key) and restart the web service. Never distribute the private key. To recheck the fingerprint, run the command below.
+
+```sh
+openssl x509 -in private/tls/cert.pem -noout -fingerprint -sha256 -dates
+```
+
+## Smart Scan
+
+Choose **Start scan**. Take a photo, import JPEG, PNG or WebP images, or open an existing image and choose **Smart Scan**. Camera access requires a supported browser, a trusted secure origin and camera permission. File import is also available on mobile.
+
+1. Check the automatic crop. Under **Crop**, drag any corner or use the arrow keys. Reset to the full image if edge detection misses part of a page.
+2. Rotate, adjust the filter, add or reorder pages, and review the preview.
+3. Enter a name. Use **Save to** to browse or create a destination folder. The initial destination is the current folder.
+4. Save a multipage PDF with optional English text recognition, or a single JPEG. The original file remains unchanged. The service refuses to overwrite an existing name.
+
+The worker uses OpenCV for perspective correction and Tesseract for searchable PDFs. OCR adds a text layer to the PDF, while the workspace search matches file names. Check important values against the original. Input limits are 12 pages, 16 MiB and 24 megapixels per image, 64 MiB in total. Output images are scaled to at most 3,000 pixels per side. One scan operation runs at a time. The worker has no network, credentials or access to the files volume. Image processing runs on the server.
+
+## Configuration
+
+Edit `.env`, then apply changes with `docker compose up -d --force-recreate --wait`. Restarting the web process ends all sessions and pending sign-ins.
+
+| Setting | Purpose |
+| --- | --- |
+| `BIND_IP`, `APP_URL` | Host IPv4 address and exact HTTPS origin, including port. The Host and Origin headers must match. Use the matching certificate. |
+| `DATA_DIR` | Dedicated writable directory for the shared tree. Defaults to `./files`. |
+| `RUN_UID`, `RUN_GID` | Same non-root numeric user and group for both containers. Setup uses the invoking account. |
+| `MAX_UPLOAD_MIB` | Per-file upload limit. Defaults to 1,024 MiB. The service also reserves 256 MiB of free space. |
+| `AUTH_MODE` | `local`, `oidc` or `both`. Local is the default. |
+| `LOCAL_USERNAME` | The single local writer. Changing it also changes the personal library identity. |
+
+### OpenID Connect
+
+The public checkout is fully usable in local mode. OpenID requires the separately maintained **private FastAPI OpenID tool**. Install its reviewed `openid_tool.py` on the Docker host and give the service user read permission. Compose mounts just this file read-only. The default path points to an empty module for local mode. The web image already includes the Python dependencies. Recreate the web container after updating the helper.
+
+Use a confidential authorization-code client with PKCE S256, a signing key, HTTPS discovery and `openid profile email` scopes. The helper requires provider endpoints on the same HTTPS authority as the issuer. Register the exact callback `https://files.example.org:5555/auth/callback`, the root URL including the trailing slash for post-logout redirects and, if supported, `https://files.example.org:5555/auth/logout/backchannel` for signed logout events. Substitute your actual HTTPS origin.
+
+```dotenv
+APP_URL=https://files.example.org:5555
+AUTH_MODE=both
+OIDC_TOOL_PATH=../tools/openid/openid_tool.py
+OIDC_ISSUER=https://id.example.org/application/o/files/
+OIDC_CLIENT_ID=replace-with-client-id
+OIDC_CLIENT_SECRET='replace-with-client-secret'
+OIDC_WRITERS='["subject-identifier-for-editor"]'
+OIDC_READERS='["subject-identifier-for-reviewer"]'
+OIDC_ADMIN_REQUIRED_ACR=
+```
+
+Use exact case-sensitive `sub` values from the trusted issuer. Each subject belongs in only one list. Readers can browse, download and manage personal stars. Writers can also modify shared data and save scans. Unlisted users are denied. An email address or matching username cannot grant access. The optional ACR applies to all OpenID sign-ins.
+
+Test provider sign-in, sign-out and permissions in a separate browser while `both` is active. Switch to `oidc` to disable password endpoints. To recover access, a host operator can restore `AUTH_MODE=local` and recreate the web service with a working local hash. If the password is lost, stop the web service, move the hash and any old bootstrap file to secure offline storage, then rerun setup to issue a fresh password.
+
+## Operations and security
+
+- Use a dedicated local filesystem with Linux atomic no-replace rename support. Exclude nested bind mounts, untrusted external writers, system folders, service secrets and the Docker socket. The app rejects hidden names and links, and blocks cross-device traversal.
+- The app keeps deleted files in `DATA_DIR/.filebrowser-trash/<timestamp-random>/`. A host administrator can restore files to unused names or purge expired items. Deleted empty folders are removed immediately. Monitor space and set an appropriate retention policy. Use a separate volume with a quota for large workloads.
+- Back up `DATA_DIR` and `private/auth/` with the web service stopped for a consistent snapshot. Protect backups and TLS keys separately. Interrupted uploads can leave hidden scratch files. Inspect and clean those only with the service stopped.
+- Sessions expire after 30 idle minutes or eight hours. The current architecture uses a single web process and one scanner. It does not provide multi-tenant isolation or high availability.
+- Inspect `docker compose ps` and `docker compose logs filebrowser` for health and structured audit events. Identifiers and paths are hashed. Protect logs and prevent proxies from recording credentials, cookies or callback queries.
+- Treat uploaded content as untrusted. Smart Scan performs document processing. It provides no antivirus screening. Keep clients patched, scan downloads under your organization's policy and avoid exposing this service directly to the internet.
+- Review pinned image digests and dependencies regularly. Rebuild with `docker compose build --pull --no-cache` to pick up Alpine package fixes after reviewing changes. Re-run tests and image scans before applying updates. The web dependencies are hash-locked. The worker uses Alpine packages, while `scan.txt` pins optional Python development dependencies.
+
+## Development
+
+Use Linux and Python 3.12. The OCR test uses `/usr/bin/tesseract` with English language data. The CI job also tests OCR inside the actual scanner image.
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+pip install --require-hashes --only-binary=:all: -r requirements.txt -r scan.txt
+pip install httpx==0.29.0 ruff==0.17.8 mypy==2.5.0 pip-audit==2.10.1
+python -W error -m unittest discover -v
+ruff format --check app tests
+ruff check app tests
+mypy --ignore-missing-imports --check-untyped-defs app tests
+pip-audit --disable-pip --no-deps -r requirements.txt -r scan.txt
+```
+
+To refresh the lock files, review the `.in` files, then run `uv pip compile --no-header --generate-hashes --python-version 3.12 requirements.in -o requirements.txt` and the corresponding command for `scan.in`. The tests simulate the OpenID client. A deployment needs separate verification with its registered provider.
+
+Inter and the Lucide icon subset are self-hosted. See [Inter license](app/web/font-license.txt) and [Lucide license](app/web/icons-license.txt).

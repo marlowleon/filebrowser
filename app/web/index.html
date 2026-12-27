@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#fafaff" />
+    <title>filebrowser</title>
+    <link rel="icon" href="/web/logo.svg" />
+    <link rel="preload" href="/web/inter.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/web/style.css" />
+    <link rel="stylesheet" href="/web/scan.css" />
+    <script type="module" src="/web/app.js"></script>
+  </head>
+  <body>
+    <main id="login" hidden>
+      <section class="loginForm">
+        <div class="brand"><img src="/web/logo.svg" alt="" />filebrowser</div>
+        <div class="signin">
+          <h1>Welcome back</h1>
+          <p>Sign in to your filebrowser workspace.</p>
+          <form id="credentials" method="post">
+            <label
+              >Username<input
+                name="username"
+                autocomplete="username"
+                required
+                autocapitalize="none"
+                spellcheck="false"
+                placeholder="Enter your username"
+            /></label>
+            <label
+              >Password<span class="password"
+                ><input
+                  name="password"
+                  placeholder="Enter your password"
+                  type="password"
+                  autocomplete="current-password"
+                  required
+                  maxlength="512" /><button
+                  type="button"
+                  class="plain square"
+                  id="reveal"
+                  aria-label="Show password"
+                >
+                  <i data-icon="eye"></i></button></span
+            ></label>
+            <button class="primary">Sign in <i data-icon="arrow-right"></i></button>
+          </form>
+          <div id="or" hidden>or</div>
+          <a href="/auth/oidc" class="button" id="oidc" hidden
+            ><i data-icon="key-round"></i>Continue with OpenID</a
+          >
+          <p class="error" id="loginError" role="alert"></p>
+        </div>
+        <div class="secure"><i data-icon="lock-keyhole"></i> Secure connection</div>
+      </section>
+      <section class="intro">
+        <div class="orbit"></div>
+        <img alt="" src="/web/art.svg" />
+        <div>
+          <h2>From paper to PDF</h2>
+          <p>Capture a document, adjust the crop and<br />save a searchable PDF to any folder.</p>
+        </div>
+      </section>
+    </main>
+    <div id="workspace" hidden>
+      <div id="shade" hidden></div>
+      <aside id="sidebar">
+        <a class="brand" href="/"><img src="/web/logo.svg" alt="" />filebrowser</a>
+        <div class="caption">Workspace</div>
+        <nav aria-label="Workspace">
+          <button data-section="files"><i data-icon="folder-closed"></i>All files</button>
+          <button data-section="recent"><i data-icon="clock-3"></i>Recent</button>
+          <button data-section="starred"><i data-icon="star"></i>Starred</button>
+          <button data-section="scans"><i data-icon="file-scan"></i>My scans</button>
+        </nav>
+        <div class="divider"></div>
+        <button class="sideScan write" id="sideScan">
+          <i data-icon="scan-line"></i>Smart Scan<i data-icon="plus"></i>
+        </button>
+        <div class="spacer"></div>
+        <div class="storage">
+          <div><i data-icon="hard-drive"></i>Disk usage <span id="percent"></span></div>
+          <progress max="100" value="0" aria-label="Disk usage"></progress>
+          <small id="disk"></small>
+        </div>
+        <button class="plain" id="account" aria-label="Account settings">
+          <span id="avatar"></span
+          ><span class="identity"><b id="username"></b><small id="accountType"></small></span
+          ><i data-icon="chevrons-up-down"></i>
+        </button>
+      </aside>
+      <main id="browser">
+        <header>
+          <button id="burger" class="plain square" aria-label="Open navigation">
+            <i data-icon="menu"></i>
+          </button>
+          <label class="search"
+            ><i data-icon="search"></i
+            ><input
+              type="search"
+              id="search"
+              aria-label="Search files and folders"
+              placeholder="Search files and folders"
+              maxlength="255"
+              autocomplete="off"
+            /><kbd>/</kbd></label
+          >
+          <div class="spacer"></div>
+          <button class="write" id="mkdir" aria-label="New folder">
+            <i data-icon="folder-plus"></i><span>New folder</span>
+          </button>
+          <button class="primary write" id="upload" aria-label="Upload files">
+            <i data-icon="upload"></i><span>Upload</span>
+          </button>
+          <input type="file" id="uploader" multiple hidden />
+        </header>
+        <section class="content">
+          <div class="row heading">
+            <div id="breadcrumbs"></div>
+            <div class="spacer"></div>
+            <button id="refresh" class="plain square" aria-label="Refresh" title="Refresh">
+              <i data-icon="refresh-cw"></i>
+            </button>
+            <div class="switch">
+              <button id="list" class="square plain" aria-label="List view" title="List">
+                <i data-icon="list"></i></button
+              ><button id="grid" class="square plain" aria-label="Grid view" title="Grid">
+                <i data-icon="layout-grid"></i>
+              </button>
+            </div>
+          </div>
+          <div id="banner">
+            <div class="copy">
+              <h2>Smart Scan</h2>
+              <p>Turn photos and paper documents into searchable PDFs.</p>
+              <button id="startScan"><i data-icon="scan-line"></i>Start scan</button>
+            </div>
+            <img src="/web/art.svg" alt="" />
+          </div>
+          <div id="notice" role="status"></div>
+          <section id="folders">
+            <div class="row">
+              <h2>Folders</h2>
+              <span class="count" id="nFolders"></span>
+            </div>
+            <div id="cards"></div>
+          </section>
+          <section id="files">
+            <div class="row">
+              <h2 id="filesLabel">Files</h2>
+              <span class="count" id="nFiles"></span>
+              <div class="spacer"></div>
+              <button id="sort" class="plain">
+                <i data-icon="arrow-down-wide-narrow"></i><span>Name</span
+                ><i data-icon="chevron-down"></i>
+              </button>
+            </div>
+            <div id="items"></div>
+          </section>
+        </section>
+      </main>
+      <div id="drop" hidden><i data-icon="cloud-upload"></i> Drop files to upload</div>
+    </div>
+    <div id="menu" popover="auto"></div>
+    <div id="toast" role="status" hidden></div>
+    <noscript>Enable JavaScript to open filebrowser.</noscript>
+  </body>
+</html>

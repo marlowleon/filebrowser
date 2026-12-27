@@ -1,0 +1,6 @@
+argon2-cffi==25.1.0
+cryptography==51.0.1
+fastapi==0.168.5
+PyJWT==2.15.1
+starlette==1.11.2
+uvicorn==0.58.0

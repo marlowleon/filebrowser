@@ -1,0 +1,35 @@
+name: Checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify source and dependencies
+        run: |
+          python3.12 -m venv .venv
+          source .venv/bin/activate
+          pip install --require-hashes --only-binary=:all: -r requirements.txt -r scan.txt
+          pip install httpx==0.29.0 ruff==0.17.8 mypy==2.5.0 pip-audit==2.10.1
+          pip check
+          pip-audit --disable-pip --no-deps -r requirements.txt -r scan.txt
+          ruff format --check app tests
+          ruff check app tests
+          mypy --ignore-missing-imports --check-untyped-defs app tests
+          for source in app/web/*.js; do node --input-type=module --check < "$source"; done
+          sh -n setup.sh
+          python -W error -m unittest -v tests.test_api tests.test_storage tests.test_library
+      - name: Build and test offline OCR
+        run: |
+          docker compose --env-file .env.example config -q
+          docker build --target web -t web-test .
+          docker build --target scan -t scan-test .
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777,size=256m \
+            -v "$PWD/tests:/srv/tests:ro" scan-test python -W error -m unittest -v tests.test_scanner tests.test_worker

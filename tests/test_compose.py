@@ -41,9 +41,19 @@ class StorageConfigTests(unittest.TestCase):
                     env=env,
                 )
             )
-        self.assertEqual(set(model["services"]), {"filebrowser", "scan"})
+        self.assertEqual(set(model["services"]), {"filebrowser", "scan", "preview"})
         web = model["services"]["filebrowser"]
         worker = model["services"]["scan"]
+        preview = model["services"]["preview"]
+        self.assertEqual(preview["network_mode"], "none")
+        self.assertTrue(preview["read_only"])
+        self.assertFalse(preview.get("environment"))
+        (socket,) = preview["volumes"]
+        self.assertEqual(socket["target"], "/run/preview")
+        self.assertEqual(socket["source"], str(ROOT / "private/preview"))
+        (client,) = [v for v in web["volumes"] if v["target"] == "/run/preview"]
+        self.assertEqual(client["source"], socket["source"])
+        self.assertTrue(client["read_only"])
         self.assertEqual([v["target"] for v in worker["volumes"]], ["/run/scan"])
         self.assertNotIn("DATA_VOLUME", web["environment"])
         self.assertNotIn("DATA_DIR", web["environment"])

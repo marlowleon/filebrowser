@@ -25,7 +25,7 @@ jobs:
           for source in app/web/*.js; do node --input-type=module --check < "$source"; done
           node --test tests/*.test.mjs
           sh -n setup.sh
-          python -W error -m unittest -v tests.test_api tests.test_users tests.test_storage tests.test_library
+          python -W error -m unittest -v tests.test_api tests.test_users tests.test_storage tests.test_library tests.test_inline tests.test_viewer
       - name: Build and test offline OCR
         run: |
           docker compose --env-file .env.example config -q
@@ -35,3 +35,9 @@ jobs:
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777,size=256m \
             -v "$PWD/tests:/srv/tests:ro" scan-test python -W error -m unittest -v tests.test_scanner tests.test_worker
+      - name: Build and test offline previews
+        run: |
+          docker build --target preview -t preview-test .
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777,size=192m \
+            -v "$PWD/tests:/srv/tests:ro" preview-test python -W error -m unittest -v tests.test_preview_worker

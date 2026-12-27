@@ -7,7 +7,7 @@ ip=${1:-127.0.0.1}
 python3 -c 'import ipaddress,sys; ip=ipaddress.IPv4Address(sys.argv[1]); assert not ip.is_unspecified and not ip.is_multicast' "$ip"
 if [ "$(id -u)" = 0 ]; then echo 'Run as your normal Docker user.' >&2; exit 1; fi
 if [ ! -e files ]; then mkdir -p files/Documents files/Photos files/Projects files/Scans; fi
-mkdir -p files private/socket private/tls private/auth
+mkdir -p files private/socket private/preview private/tls private/auth
 if [ ! -e .env ]; then
     sed -e "s/127\.0\.0\.1/$ip/g" -e "s/^RUN_UID=.*/RUN_UID=$(id -u)/" \
         -e "s/^RUN_GID=.*/RUN_GID=$(id -g)/" .env.example >.env

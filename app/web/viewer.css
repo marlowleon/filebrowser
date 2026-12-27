@@ -1,0 +1,192 @@
+dialog.preview[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  width: min(1100px, 95vw);
+  max-width: none;
+  height: min(900px, 92dvh);
+  padding: 0;
+  overflow: hidden;
+  font-size: 14px;
+}
+dialog.preview[data-view="audio"] {
+  width: min(540px, 95vw);
+  height: min(510px, 92dvh);
+}
+.preview > .row:first-child {
+  margin: 0;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+  gap: 12px;
+}
+.preview h2 {
+  flex: 1;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  font-size: 16px;
+}
+.preview .view-content {
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  overflow: hidden;
+}
+.view-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  background: var(--soft);
+  overflow: auto;
+  overscroll-behavior: contain;
+  min-width: 0;
+}
+.view-stage img {
+  display: block;
+  margin: auto;
+  flex: none;
+  cursor: zoom-out;
+}
+.view-stage img[data-zoom="0"] {
+  max-width: 100%;
+  max-height: 100%;
+  cursor: zoom-in;
+}
+.preview[data-view="pdf"] .view-stage {
+  padding: 12px;
+  background: var(--line);
+}
+.preview[data-view="pdf"] img {
+  box-shadow: 0 2px 7px #20203824;
+}
+.view-stage pre {
+  margin: 0;
+  padding: 22px;
+  font: 14px/1.6 ui-monospace, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  tab-size: 4;
+}
+.view-stage pre.view-binary {
+  white-space: pre;
+  max-width: none;
+  font-size: 13px;
+}
+.view-status {
+  position: absolute;
+  left: 50%;
+  top: 43%;
+  transform: translate(-50%, -50%);
+  background: var(--surface);
+  padding: 10px 14px;
+  border-radius: 11px;
+  text-align: center;
+  box-shadow: 0 3px 14px #15143820;
+  pointer-events: none;
+}
+.view-tools, .view-nav, .view-zoom, .view-seek {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.view-tools {
+  border-top: 1px solid var(--line);
+  padding: 8px 14px;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 550;
+}
+.view-tools:empty, .view-label:empty { display: none; }
+.view-label, .view-time, .preview-info {
+  color: var(--muted);
+}
+.view-tools button {
+  padding: 8px 10px;
+}
+.view-tools .view-zoom button.square {
+  color: var(--ink);
+  font-size: 23px;
+}
+.view-nav input {
+  padding: 6px 4px;
+  width: 64px;
+  text-align: center;
+  appearance: textfield;
+}
+.view-nav input::-webkit-inner-spin-button { appearance: none; }
+.preview[data-view="audio"] .view-stage {
+  background: linear-gradient(135deg, var(--soft), var(--tint));
+  align-items: center;
+  padding: 20px;
+  justify-content: safe center;
+  gap: 16px;
+}
+.view-album {
+  border-radius: 24px;
+  padding: 28px;
+  color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 14px 30px #39298115;
+}
+.view-album svg.icon { width: 52px; height: 52px; }
+.view-track {
+  text-align: center;
+  width: 100%;
+  font-size: 16px;
+}
+.view-stage audio {
+  width: min(100%, 410px);
+  flex: none;
+}
+.preview[data-view="video"] .view-stage { background: #08090e; }
+.view-stage video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.view-seek { flex: 1 0 100%; gap: 12px; }
+.view-time { font-variant-numeric: tabular-nums; }
+.view-seek input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+.preview > .error:not(:empty) {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 9px;
+  margin: 8px 16px;
+}
+.preview > footer {
+  padding: 14px 18px;
+  margin: 0;
+  align-items: center;
+  border-top: 1px solid var(--line);
+}
+.preview-info { margin-right: auto; font-size: 13px; }
+@media (max-width: 680px) {
+  dialog.preview[open] {
+    width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    border: 0;
+  }
+  .preview > .row:first-child { padding: 10px 12px; }
+  .preview > footer { padding: 12px 12px max(12px, env(safe-area-inset-bottom)); }
+  .preview > footer .button, .preview > footer button { padding: 10px; }
+  .preview-info { display: none; }
+  .view-tools { padding: 7px 4px; gap: 6px; }
+  .view-nav, .view-zoom { gap: 2px; }
+  .view-tools button.square { width: 31px; }
+  .view-nav input { width: 48px; }
+  .view-seek { padding: 6px 12px; }
+  .preview[data-view="pdf"] .view-label { display: none; }
+}

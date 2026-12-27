@@ -6,7 +6,7 @@ import { runInNewContext } from "node:vm";
 
 // Exercise the browser's actual file picker and history handlers without loading the scanner.
 const source = readFileSync(new URL("../app/web/app.js", import.meta.url), "utf8").replace(
-  /^import .*;$/m,
+  /^import .*;$/gm,
   "",
 );
 

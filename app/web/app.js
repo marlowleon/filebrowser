@@ -1,4 +1,5 @@
 import { startScan } from "./scan.js";
+import { viewerType, showContent } from "./viewer.js";
 
 const $ = (id) => document.getElementById(id);
 const labels = { files: "All files", recent: "Recent", starred: "Starred", scans: "My scans" };
@@ -432,15 +433,16 @@ function fileIcon(file) {
   const box = el("span", "fileGlyph");
   const name = file.name.toLowerCase();
   let type = "file-text";
-  if (/\.(png|jpeg|jpg|webp|heic|gif)$/.test(name)) {
+  const kind = viewerType(name);
+  if (kind === "image" || kind === "heic") {
     type = "file-image";
     box.classList.add("pic");
   } else if (name.endsWith(".pdf")) box.classList.add("pdf");
   else if (/\.(zip|7z|tar|gz|rar)$/.test(name)) {
     type = "file-archive";
     box.classList.add("zip");
-  } else if (/\.(mp3|wav|flac)$/.test(name)) type = "file-music";
-  else if (/\.(mp4|mov|webm)$/.test(name)) type = "file-video";
+  } else if (kind === "audio") type = "file-music";
+  else if (kind === "video") type = "file-video";
   else if (/\.(csv|xls|xlsx)$/.test(name)) type = "file-spreadsheet";
   box.append(glyph(type));
   return box;
@@ -454,52 +456,42 @@ const getImage = async (file) => {
     type: "image/" + (extension === "jpg" ? "jpeg" : extension),
   });
 };
-async function preview(file) {
+function preview(file) {
   const scope = drive;
   const { dialog, content, foot, error } = modal(file.name, "preview");
+  const url = (endpoint, params = {}) =>
+    locationURL("/api/" + endpoint + "?" + new URLSearchParams({ path: file.path, ...params }), scope);
+  const title = dialog.querySelector("h2");
+  title.title = file.name;
+  title.before(fileIcon(file));
+  const info = el(
+    "span",
+    "preview-info",
+    size(file.size) + " · " + new Date(file.modified * 1000).toLocaleDateString(),
+  );
   const dl = el("a", "button", "Download");
-  dl.href = fileURL(file);
+  dl.href = url("download");
   dl.download = file.name;
   dl.prepend(glyph("download"));
-  foot.append(dl);
-  const info = el(
-    "p",
-    "",
-    size(file.size) + " · " + new Date(file.modified * 1000).toLocaleString(),
-  );
-  content.append(info);
-  dialog.showModal();
-  try {
-    if (picture(file)) {
-      const image = await getImage(file);
-      if (!dialog.open) return;
-      const img = el("img");
-      const address = URL.createObjectURL(image);
-      dialog.addEventListener("close", () => URL.revokeObjectURL(address));
-      img.alt = file.name;
-      img.src = address;
-      content.prepend(img);
-      if (canScan(scope))
-        foot.prepend(
-          button(
-            "Smart Scan",
-            "scan-line",
-            () => {
-              dialog.close();
-              scan(image, scope);
-            },
-            "primary",
-          ),
-        );
-    } else if (/\.(txt|md|csv|log|json|tsv|xml|ya?ml)$/i.test(file.name) && file.size <= 524288) {
-      content.prepend(el("pre", "", await (await api(fileURL(file))).text()));
-    } else {
-      content.prepend(fileIcon(file));
-      content.append(el("p", "", "Download this file to view it on your device."));
-    }
-  } catch (e) {
-    error.textContent = e.message;
+  foot.append(info, dl);
+  if (picture(file) && canScan(scope)) {
+    const smartScan = button("Smart Scan", "scan-line", async () => {
+      smartScan.disabled = true;
+      try {
+        const photo = await getImage(file);
+        if (!dialog.open || !canScan(scope)) return;
+        dialog.close();
+        scan(photo, scope);
+      } catch (err) {
+        error.textContent = err.message;
+      } finally {
+        smartScan.disabled = false;
+      }
+    }, "primary");
+    dl.before(smartScan);
   }
+  dialog.showModal();
+  showContent({ file, url, dialog, content, error, api, el, button, glyph });
 }
 async function star(f) {
   const scope = drive;
@@ -516,7 +508,7 @@ function fileMenu(anchor, f) {
     if (drive === scope) toast("Moved to " + destination);
   };
   showMenu(anchor, [
-    [folder ? "Open" : "View details", folder ? "folder-open" : "eye", () => openFile(f)],
+    [folder ? "Open" : "Preview", folder ? "folder-open" : "eye", () => openFile(f)],
     !folder && [
       "Download",
       "download",

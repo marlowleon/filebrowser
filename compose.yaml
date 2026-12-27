@@ -33,6 +33,27 @@ services:
       start_period: 12s
       start_interval: 2s
       timeout: 5s
+  preview:
+    <<: *security
+    build:
+      context: .
+      target: preview
+    network_mode: none
+    cpus: 2
+    mem_limit: 1024m
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=192m,mode=1777"]
+    volumes:
+      - type: bind
+        source: ./private/preview
+        target: /run/preview
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import stat,os; assert stat.S_ISSOCK(os.stat('/run/preview/worker.sock').st_mode)"]
+      interval: 30s
+      start_period: 12s
+      start_interval: 2s
+      timeout: 5s
+      retries: 3
   filebrowser:
     <<: *security
     extends:
@@ -61,6 +82,11 @@ services:
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777"]
     volumes:
       - type: bind
+        source: ./private/preview
+        target: /run/preview
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
         source: ./private/socket
         target: /run/scan
         read_only: true
@@ -81,6 +107,7 @@ services:
         bind: {create_host_path: false}
     depends_on:
       scan: {condition: service_started}
+      preview: {condition: service_started}
     healthcheck:
       test: ["CMD", "python", "-c", "import http.client as h,ssl; c=h.HTTPSConnection('127.0.0.1',8443,context=ssl._create_unverified_context(),timeout=3); c.request('GET','/healthz'); assert c.getresponse().status == 200"]
       interval: 30s

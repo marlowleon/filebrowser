@@ -1,9 +1,9 @@
 # filebrowser
 
-A self-hosted browser for local files and mounted network shares. The web app serves HTTPS on port 5555. A separate offline worker turns photos into documents. This project is an independent Python implementation inspired by [File Browser](https://github.com/filebrowser/filebrowser). It uses its own API, configuration and identity store.
+A self-hosted browser for local files and mounted network shares. The web app serves HTTPS on port 5555. Separate offline workers handle document scanning and media previews. This project is an independent Python implementation inspired by [File Browser](https://github.com/filebrowser/filebrowser). It uses its own API, configuration and identity store.
 
 - Browse folders, search names recursively, upload by drag and drop, download, rename, move, create folders and delete files or empty folders.
-- Preview common images and small text files. Download other formats, including PDFs, as attachments.
+- Open images, PDFs, audio, video and text in the browser. Download the original file separately.
 - Switch locations and search each one independently. Each location has its own stars, recent activity and scan history for each account.
 - Let people register with OpenID Connect alongside local accounts. Assign read or edit access to selected shares and folders per user.
 - Switch between light, dark and device themes at sign-in or under **Theme** in the sidebar. The default follows your device. Your choice is saved in this browser.
@@ -60,6 +60,28 @@ In **Users**, choose **Edit**, check **Administrator** and choose **Save changes
 Administrators can manage other users and administrators, including promoting, demoting, disabling and deleting accounts. They can access all local files and eligible shares, including new shares, and make changes wherever storage permits. Clearing **Administrator** restores the person's saved folder and share assignments. The original administrator configured by `LOCAL_USERNAME` stays outside the managed list. Other administrators cannot change that account or its password.
 
 If a deployment explicitly marks any share `local_only`, OpenID administrators cannot access those shares, manage accounts with those grants, or create or take over a local administrator with access to them.
+
+## View files
+
+Select a file name or choose **Preview** in its menu. Viewers use the same read permissions as downloads. **Download** always retrieves the original file.
+
+| File | Viewer |
+| --- | --- |
+| PNG, JPEG, GIF, WebP, AVIF, BMP, ICO | Browser image viewer with zoom and fit controls. **Smart Scan** is available for eligible photos. |
+| Apple HEIC and HEIF | The offline worker converts a still image to JPEG for display. |
+| PDF | Read one rendered page at a time. Select a page number, use the arrows or zoom in. Text selection, interactive forms and password entry are unavailable. |
+| MP4, QuickTime MOV, WebM, MKV, HEVC/H.265 and other common video formats | Play in the browser. **Compatibility mode** converts video to a WebM stream with VP8 and Opus if native playback fails. A separate seek bar jumps within the source when its duration is available. |
+| MP3, WAV, AAC, M4A, FLAC, Ogg and other common audio formats | Play in the browser with an MP3 conversion option for incompatible audio. |
+| Text, source code and other files | Read plain text or inspect binary data as hexadecimal in 32 KiB sections. The viewer displays markup literally. It does not render proprietary document formats or run scripts. |
+
+The browser requests byte ranges for native playback. Converted streams depend on browser codec support and server capacity. The preview worker accepts two simultaneous jobs and has no network, credentials or storage mounts. The web service sends it an open read-only file descriptor after checking the selected location. PDF rendering supports up to 256 MiB and 10,000 pages, HEIC input up to 64 MiB, and rendered images up to 16 MiB each. Converted video is limited to 1280 × 720 at up to 30 fps. A conversion stream can run for up to six hours. Originals stay unchanged.
+
+**Upgrading an existing installation** — Run the following commands from the project directory as the service operator. The new socket directory must be writable by the configured service UID. Restarting the web app ends active sessions.
+
+```sh
+mkdir -p -m 700 private/preview
+docker compose up -d --build --wait
+```
 
 ## Smart Scan
 
@@ -164,11 +186,11 @@ Test provider sign-in, sign-out and permissions in a separate browser while `bot
 - Sessions expire after 30 idle minutes or eight hours. The current architecture uses a single web process and one scanner. It does not provide multi-tenant isolation or high availability.
 - Inspect `docker compose ps` and `docker compose logs filebrowser` for health and structured audit events. Identifiers and paths are hashed. Protect logs and prevent proxies from recording credentials, cookies or callback queries.
 - Treat uploaded content as untrusted. Smart Scan performs document processing. It provides no antivirus screening. Keep clients patched, scan downloads under your organization's policy and avoid exposing this service directly to the internet.
-- Review pinned image digests and dependencies regularly. Rebuild with `docker compose build --pull --no-cache` to pick up Alpine package fixes after reviewing changes. Re-run tests and image scans before applying updates. The web dependencies are hash-locked. The worker uses Alpine packages, while `scan.txt` pins optional Python development dependencies.
+- Review pinned image digests and dependencies regularly. Rebuild with `docker compose build --pull --no-cache` to pick up Alpine package fixes after reviewing changes. Re-run tests and image scans before applying updates. The web dependencies are hash-locked. The workers use Alpine packages, while `scan.txt` pins optional Python development dependencies.
 
 ## Development
 
-Use Linux and Python 3.12. The OCR test uses `/usr/bin/tesseract` with English language data. The CI job also tests OCR inside the actual scanner image.
+Use Linux and Python 3.12. The OCR test uses `/usr/bin/tesseract` with English language data. CI tests the scanner and preview worker inside their respective images, including FFmpeg, Poppler and libheif conversions.
 
 ```sh
 python3.12 -m venv .venv

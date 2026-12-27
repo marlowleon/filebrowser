@@ -1113,26 +1113,6 @@ button.danger:not(.plain) {
   overflow-wrap: anywhere;
   z-index: 5;
 }
-.preview {
-  max-width: min(800px, 95vw);
-  width: 750px;
-}
-.preview img {
-  display: block;
-  max-width: 100%;
-  max-height: 55dvh;
-  margin: 12px auto;
-}
-.preview pre {
-  max-height: 50dvh;
-  overflow: auto;
-  white-space: pre-wrap;
-  background: var(--soft);
-  padding: 12px;
-}
-.preview .fileGlyph {
-  margin-bottom: 20px;
-}
 [data-theme="dark"] .fileGlyph.pdf {
   background: #462a38;
   color: #ff9ba1;

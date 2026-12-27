@@ -1,10 +1,10 @@
-"""HTTPS-only file service. The scanner runs in a separate, offline container."""
+"""HTTPS-only file service with separate offline scan and preview workers."""
 
 import asyncio
 import json
 import os
 import threading
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import Annotated, TypeAlias
@@ -12,12 +12,13 @@ from urllib.parse import quote, urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import contextmanager_in_threadpool
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool as offload
 from starlette.requests import ClientDisconnect
 
-from . import scan_client
+from . import inline, scan_client, viewer
 from .accounts import Account
 from .auth import Auth, Session, audit, new_password, valid_csrf
 from .library import Library
@@ -28,7 +29,7 @@ MIB = 1024 * 1024
 WEB = Path(__file__).parent / "web"
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
-    "font-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; "
+    "font-src 'self'; img-src 'self' blob:; media-src 'self'; connect-src 'self'; base-uri 'none'; "
     "frame-ancestors 'none'; form-action 'self'; object-src 'none'",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -249,7 +250,7 @@ def create_app(
         response.headers.update(HEADERS)
         return response
 
-    @app.exception_handler(422)
+    @app.exception_handler(RequestValidationError)
     async def invalid(request, exc):
         return problem(400, "Invalid parameters.")
 
@@ -425,6 +426,36 @@ def create_app(
         usage = storage.usage()
         recheck(request)
         return {**listing, "usage": usage}
+
+    @app.api_route("/api/preview", methods=["GET", "HEAD"])
+    def preview(request: Request, path: str, library: SelectedLibrary):
+        return inline.serve(
+            request,
+            path,
+            library,
+            lambda: auth.current(request) is request.state.session,
+        )
+
+    @app.get("/api/view")
+    def view(
+        request: Request,
+        path: str,
+        op: str,
+        library: SelectedLibrary,
+        stack: Annotated[ExitStack, Depends(viewer.resources)],
+        page: int = 1,
+        start: float = 0,
+    ):
+        return viewer.serve(
+            request,
+            path,
+            library,
+            stack,
+            lambda: auth.current(request) is request.state.session,
+            op,
+            page,
+            start,
+        )
 
     @app.get("/api/download")
     def download(request: Request, path: str, library: SelectedLibrary):

@@ -2,6 +2,8 @@
 
 import json
 import secrets
+import sqlite3
+from contextlib import closing
 from unittest.mock import patch
 
 from tests.test_api import ARCHIVE, FILES, LOGIN, SESSION, TEAM, ApiFixture
@@ -10,6 +12,89 @@ USERS = "/api/admin/users"
 DELETE = USERS + "/delete"
 FOLDER = {"location": "local", "path": "Documents/Example", "writable": True}
 SHARE = {"location": "team", "path": "", "writable": False}
+
+
+class AdministratorTest(ApiFixture):
+    async def test_upgrade_preserves_existing_accounts_without_elevating_them(self):
+        db = self.state / "accounts.db"
+        db.touch(mode=0o600)
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.executescript("""
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    password_hash TEXT NOT NULL, enabled INTEGER NOT NULL,
+                    revision INTEGER NOT NULL, grants TEXT NOT NULL
+                );
+                CREATE TABLE oidc_accounts (
+                    id TEXT PRIMARY KEY, issuer TEXT NOT NULL, client_id TEXT NOT NULL,
+                    subject TEXT NOT NULL, username TEXT NOT NULL, enabled INTEGER NOT NULL,
+                    revision INTEGER NOT NULL, grants TEXT NOT NULL,
+                    UNIQUE (issuer, client_id, subject)
+                );
+            """)
+            conn.execute(
+                "INSERT INTO accounts VALUES ('member', 'Sam', ?, 1, 3, '[]')",
+                (self.password_hash,),
+            )
+            conn.execute(
+                "INSERT INTO oidc_accounts VALUES ('oidc-one', ?, ?, 'one', 'Sam', 0, 4, '[]')",
+                (self.provider.issuer, self.provider.client_id),
+            )
+        for _ in range(2):
+            owner = await self.client(self.make("both"))
+            await self.login(owner)
+            users = (await owner.get(USERS)).json()["users"]
+            self.assertEqual(
+                {u["id"]: (u["enabled"], u["revision"], u["admin"]) for u in users},
+                {"member": (True, 3, False), "oidc-one": (False, 4, False)},
+            )
+
+    async def test_admins_manage_each_other_and_cannot_modify_original_admin(self):
+        app = self.make("both", OIDC_AUTO_REGISTER="true")
+        owner, local, oidc = [await self.client(app) for _ in range(3)]
+        await self.login(owner)
+        await self.login(oidc, "person")
+        (registered,) = (await owner.get(USERS)).json()["users"]
+        # A matching provider display name never identifies the original account.
+        self.assertEqual(registered.pop("oidc")["subject"], "person")
+        result = await owner.post(USERS, json={**registered, "admin": True})
+        self.assertEqual(result.status_code, 200)
+        self.assertTrue((await self.login(oidc, "person"))["admin"])
+        fields = {
+            "username": "Sam",
+            "password": secrets.token_urlsafe(24),
+            "enabled": True,
+            "grants": [],
+            "admin": True,
+        }
+        self.assertEqual((await oidc.post(USERS, json=fields)).status_code, 200)
+        with patch.object(self, "credentials", fields):
+            self.assertTrue((await self.login(local))["admin"])
+        users = (await local.get(USERS)).json()["users"]
+        self.assertEqual(len(users), 2)
+        (peer,) = [u for u in users if "oidc" in u]
+        peer.pop("oidc")
+        demote = await local.post(USERS, json={**peer, "admin": False})
+        self.assertEqual(demote.status_code, 200)
+        self.assertEqual((await oidc.get(USERS)).status_code, 401)
+        self.assertFalse((await self.login(oidc, "person"))["admin"])
+        (peer,) = [u for u in (await local.get(USERS)).json()["users"] if "oidc" in u]
+        peer.pop("oidc")
+        promote = await local.post(USERS, json={**peer, "admin": True})
+        self.assertEqual(promote.status_code, 200)
+        self.assertTrue((await self.login(oidc, "person"))["admin"])
+        (sam,) = [u for u in users if u["username"] == "Sam"]
+        disabled = await oidc.post(USERS, json={**sam, "enabled": False})
+        self.assertEqual(disabled.status_code, 200)
+        self.assertEqual((await local.get(USERS)).status_code, 401)
+        reserved = await oidc.post(USERS, json={**fields, "username": "ADMIN"})
+        self.assertEqual(reserved.status_code, 409)
+        fake = {"id": "", "revision": 1}
+        result = await oidc.post(USERS, json={**fields, **fake, "username": "admin"})
+        self.assertEqual(result.status_code, 409)
+        self.assertEqual((await oidc.post(DELETE, json=fake)).status_code, 409)
+        self.assertEqual((await owner.get(USERS)).status_code, 200)
+        self.assertEqual((self.state / "hash").read_text(), self.password_hash)
 
 
 class UserApiTest(ApiFixture):
@@ -42,22 +127,24 @@ class UserApiTest(ApiFixture):
         self.assertEqual(response.json(), {"ok": True})
         (user,) = await self.users()
         self.assertNotIn("password", user)
+        self.assertIs(user["admin"], False)
         self.assertEqual(user["username"], self.account["username"])
         self.assertCountEqual(user["grants"], list(grants))
         return user
 
-    async def sign_in(self):
+    async def sign_in(self, *, admin=False):
         client = await self.client(self.app)
         with patch.object(self, "credentials", self.account):
             profile = await self.login(client)
         self.assertTrue(profile["local"])
-        self.assertFalse(profile["admin"])
+        self.assertIs(profile["admin"], admin)
         return client, profile
 
-    async def test_only_bootstrap_admin_can_manage_users(self):
+    async def test_ordinary_users_cannot_manage_users_or_promote_themselves(self):
         anonymous = await self.client(self.app)
         self.assertEqual((await anonymous.get(USERS)).status_code, 401)
         response = await self.admin.get(USERS)
+        self.assertIs(response.json()["canManageLocalAdmins"], True)
         locations = {
             item["id"]: item["writable"] for item in response.json()["locations"]
         }
@@ -75,6 +162,8 @@ class UserApiTest(ApiFixture):
         self.assertNotIn("team", [item["id"] for item in provider_profile["locations"]])
         for client in (local, oidc):
             self.assertEqual((await client.get(USERS)).status_code, 403)
+            promote = await client.post(USERS, json={**user, "admin": True})
+            self.assertEqual(promote.status_code, 403)
             edit = await client.post(USERS, json={**user, "enabled": False})
             self.assertEqual(edit.status_code, 403)
             remove = await client.post(
@@ -82,6 +171,59 @@ class UserApiTest(ApiFixture):
             )
             self.assertEqual(remove.status_code, 403)
         self.assertEqual(await self.users(), [user])
+
+    async def test_local_admin_promotion_and_demotion_restore_saved_grants(self):
+        user = await self.create(SHARE)
+        initial, before = await self.sign_in()
+        for value in ("true", 1, None):
+            invalid = await self.admin.post(USERS, json={**user, "admin": value})
+            self.assertEqual(invalid.status_code, 400)
+        promote = await self.admin.post(USERS, json={**user, "admin": True})
+        self.assertEqual(promote.status_code, 200)
+        self.assertEqual((await initial.get(FILES)).status_code, 401)
+        (promoted,) = await self.users()
+        self.assertIs(promoted["admin"], True)
+        self.assertEqual(promoted["grants"], [SHARE])
+
+        # An older client saving the other fields must preserve the role.
+        edit = {key: value for key, value in promoted.items() if key != "admin"}
+        self.assertEqual((await self.admin.post(USERS, json=edit)).status_code, 200)
+        manager, profile = await self.sign_in(admin=True)
+        self.assertTrue(profile["write"])
+        self.assertEqual((await manager.get(FILES)).status_code, 200)
+        listing = await manager.get(USERS)
+        self.assertEqual(listing.status_code, 200)
+        self.assertTrue(listing.json()["canManageLocalAdmins"])
+
+        (current,) = await self.users()
+        demote = await self.admin.post(USERS, json={**current, "admin": False})
+        self.assertEqual(demote.status_code, 200)
+        self.assertEqual((await manager.get(USERS)).status_code, 401)
+        ordinary, after = await self.sign_in()
+        self.assertEqual(after["locations"], before["locations"])
+        self.assertFalse(after["write"])
+        self.assertEqual((await ordinary.get(USERS)).status_code, 403)
+
+    async def test_managed_admin_changes_only_own_password_and_keeps_role(self):
+        body = {**self.account, "admin": True, "enabled": True, "grants": []}
+        self.assertEqual((await self.admin.post(USERS, json=body)).status_code, 200)
+        manager, _ = await self.sign_in(admin=True)
+        other_session, _ = await self.sign_in(admin=True)
+        replacement = secrets.token_urlsafe(24)
+        changed = await manager.post(
+            "/api/password",
+            json={"password": self.account["password"], "newPassword": replacement},
+        )
+        self.assertEqual(changed.status_code, 200)
+        self.assertIs((await manager.get(SESSION)).json()["admin"], True)
+        self.assertEqual((await other_session.get(USERS)).status_code, 401)
+        self.assertEqual(
+            (await other_session.post(LOGIN, json=self.account)).status_code, 401
+        )
+        self.account["password"] = replacement
+        await self.sign_in(admin=True)
+        self.assertEqual((self.state / "hash").read_text(), self.password_hash)
+        self.assertEqual((await self.admin.get(USERS)).status_code, 200)
 
     async def test_ungranted_user_has_no_default_location(self):
         await self.create()
@@ -224,6 +366,8 @@ class UserApiTest(ApiFixture):
     async def test_rejects_invalid_accounts_and_overlapping_grants(self):
         create = {**self.account, "enabled": True, "grants": []}
         invalid_cases: list[dict] = [
+            {"admin": "false"},
+            {"admin": 0},
             {"username": "name with spaces"},
             {"username": "a" * 65},
             {"username": "_leading"},
@@ -352,11 +496,11 @@ class OidcRegistrationTest(ApiFixture):
         self.admin = await self.client(self.app)
         self.assertTrue((await self.login(self.admin))["admin"])
 
-    async def member(self, subject="first"):
+    async def member(self, subject="first", *, admin=False):
         client = await self.client(self.app)
         profile = await self.login(client, subject)
         self.assertFalse(profile["local"])
-        self.assertFalse(profile["admin"])
+        self.assertIs(profile["admin"], admin)
         return client, profile
 
     async def account(self, subject="first"):
@@ -377,6 +521,7 @@ class OidcRegistrationTest(ApiFixture):
         user = await self.account()
         # The provider display name deliberately matches the bootstrap admin.
         self.assertEqual(user["username"], "admin")
+        self.assertIs(user["admin"], False)
         self.assertTrue(user["enabled"])
         self.assertEqual(user["grants"], [])
         for query in ("", "?location=local", "?location=archive", "?location=team"):
@@ -391,6 +536,82 @@ class OidcRegistrationTest(ApiFixture):
         self.assertEqual((await self.edit(user, password=password)).status_code, 400)
         self.assertEqual((await self.edit(user, grants=[SHARE])).status_code, 400)
         self.assertEqual(await self.account(), user)
+
+    async def test_oidc_admin_manages_regular_users_but_keeps_provider_boundaries(self):
+        first, _ = await self.member()
+        user = await self.account()
+        forged = await first.post(
+            USERS, json={"id": user["id"], "revision": user["revision"], "admin": True}
+        )
+        self.assertEqual(forged.status_code, 403)
+        archive = {**SHARE, "location": "archive"}
+        promote = await self.edit(user, admin=True, grants=[archive])
+        self.assertEqual(promote.status_code, 200)
+        self.assertEqual((await first.get(FILES)).status_code, 401)
+        self.assertIs((await self.account())["admin"], True)
+        manager, profile = await self.member(admin=True)
+        self.assertNotIn("team", [loc["id"] for loc in profile["locations"]])
+        self.assertEqual((await manager.get(FILES + "?location=team")).status_code, 400)
+        change = await manager.post(
+            "/api/password",
+            json={"password": self.password, "newPassword": secrets.token_urlsafe(24)},
+        )
+        self.assertEqual(change.status_code, 403)
+        self.assertEqual((self.state / "hash").read_text(), self.password_hash)
+
+        regular = {
+            "username": "regular",
+            "password": secrets.token_urlsafe(24),
+            "enabled": True,
+            "grants": [archive],
+        }
+        self.assertEqual((await manager.post(USERS, json=regular)).status_code, 200)
+        listing = (await manager.get(USERS)).json()
+        self.assertFalse(listing["canManageLocalAdmins"])
+        blocked = await manager.post(
+            USERS, json={**regular, "username": "new", "admin": True}
+        )
+        self.assertEqual(blocked.status_code, 403)
+        (created,) = [row for row in listing["users"] if row["username"] == "regular"]
+        self.assertIs(created["admin"], False)
+        private = await manager.post(USERS, json={**created, "grants": [SHARE]})
+        self.assertEqual(private.status_code, 400)
+        update = await manager.post(USERS, json={**created, "enabled": False})
+        self.assertEqual(update.status_code, 200)
+
+        demote = await self.edit(await self.account(), admin=False)
+        self.assertEqual(demote.status_code, 200)
+        self.assertEqual((await manager.get(USERS)).status_code, 401)
+        ordinary, profile = await self.member()
+        self.assertEqual(profile["locations"], [ARCHIVE])
+        self.assertEqual((await ordinary.get(USERS)).status_code, 403)
+
+    async def test_oidc_admin_cannot_delegate_or_take_over_local_only_grants(self):
+        await self.member()
+        promote = await self.edit(await self.account(), admin=True)
+        self.assertEqual(promote.status_code, 200)
+        manager, _ = await self.member(admin=True)
+        body = {
+            "username": "restricted",
+            "password": secrets.token_urlsafe(24),
+            "enabled": True,
+            "grants": [SHARE],
+        }
+        self.assertEqual((await manager.post(USERS, json=body)).status_code, 400)
+        self.assertEqual((await self.admin.post(USERS, json=body)).status_code, 200)
+        users = (await self.admin.get(USERS)).json()["users"]
+        (protected,) = [row for row in users if row["username"] == "restricted"]
+        visible = (await manager.get(USERS)).json()["users"]
+        self.assertNotIn(protected["id"], [row["id"] for row in visible])
+
+        # Even knowing the current ID and revision must not authorize a change.
+        attempts: list[dict] = [{"grants": []}, {"password": secrets.token_urlsafe(24)}]
+        for changes in attempts:
+            result = await manager.post(USERS, json={**protected, **changes})
+            self.assertEqual(result.status_code, 403)
+        key = {"id": protected["id"], "revision": protected["revision"]}
+        self.assertEqual((await manager.post(DELETE, json=key)).status_code, 403)
+        self.assertEqual((await self.admin.get(USERS)).json()["users"], users)
 
     async def test_explicit_grants_persist_for_subject_only_across_restart(self):
         first, _ = await self.member()

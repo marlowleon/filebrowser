@@ -157,6 +157,44 @@ dialog.userEditor {
   gap: 3px 12px;
   margin-top: 5px;
 }
+.adminMark,
+.adminChoice strong {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  color: var(--highlight);
+  font-weight: 600;
+}
+.adminMark .icon,
+.adminChoice .icon {
+  width: 16px;
+  height: 16px;
+}
+.userEditor label.adminChoice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  cursor: pointer;
+}
+.adminChoice:has(input:checked) {
+  background: var(--tint);
+  border-color: var(--highlight-line);
+}
+.userEditor .adminChoice input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+.adminChoice small {
+  display: block;
+  line-height: 1.45;
+  margin-top: 3px;
+}
 .subjectPreview {
   white-space: pre-wrap;
   font-family: ui-monospace, monospace;
@@ -429,5 +467,56 @@ button.remove:hover {
   .userTools .search {
     padding: 0 7px;
     gap: 5px;
+  }
+}
+
+.shareBulk {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-bottom: 10px;
+}
+.shareBulk button {
+  min-height: 34px;
+  padding: 7px 11px;
+  gap: 6px;
+  font-size: 13px;
+}
+.shareBulk button:first-child {
+  color: var(--highlight);
+  background: var(--tint);
+  border-color: var(--highlight-line);
+}
+.shareBulk button:first-child:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.shareBulk button:first-child .icon {
+  width: 16px;
+  height: 16px;
+}
+.shareBulk button.plain {
+  margin-left: auto;
+  color: var(--secondary);
+}
+.shareBulk small {
+  flex-basis: 100%;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+@media (max-width: 480px) {
+  .shareBulk {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .shareBulk button {
+    padding: 9px 6px;
+  }
+  .shareBulk button.plain {
+    margin: 0;
+  }
+  .shareBulk small {
+    grid-column: 1 / -1;
   }
 }

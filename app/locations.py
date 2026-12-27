@@ -196,7 +196,11 @@ class Access:
 
 def accessible(roots: dict[str, Location], session: Session) -> dict[str, Access]:
     if session.admin:
-        return {key: Access(root) for key, root in roots.items()}
+        return {
+            key: Access(root)
+            for key, root in roots.items()
+            if session.local or not root.local_only
+        }
     if session.global_role:
         # Only explicit environment roles get a view of the whole library.
         return {

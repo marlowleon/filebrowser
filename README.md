@@ -32,11 +32,11 @@ openssl x509 -in private/tls/cert.pem -noout -fingerprint -sha256 -dates
 
 ## Give someone access
 
-Sign in as the administrator configured by `LOCAL_USERNAME`. Open **Users** in the sidebar or account menu, then choose **Add user**. This screen is available in `local` and `both` modes. Only the original administrator can manage accounts.
+Sign in as an administrator. Open **Users** in the sidebar or account menu. Choose **Add user** to create a local account or **Edit** to change an existing local or OpenID account.
 
 1. Choose a username and a unique password of 15–512 characters. Share the password privately. Users can change their own password from the account menu.
 2. Under **Local folders**, choose **Add folder**, browse into the folder, then choose **Choose folder**. The user sees that folder as a starting location and can browse all its descendants. You can grant several separate folders. A folder and its parent cannot both be assigned to the same user.
-3. Under **Network shares**, search for a share and choose its access level. The grant applies to the whole share. Leave other shares at **No access**.
+3. Under **Network shares**, choose an access level for each share. **Select all** adds read access to every unselected share and keeps existing edit rights. **Read only**, **Read and edit** and **Clear** set access for the entire list. A search limits all four actions to matching shares. Read-only storage stays read-only. These actions leave local folders and future shares unchanged.
 4. Choose **Create user**. A user without any grants can sign in and change their password, but has no files to browse. Clear **Enabled** to prevent sign-in.
 
 | Permission | What the user can do |
@@ -45,13 +45,21 @@ Sign in as the administrator configured by `LOCAL_USERNAME`. Open **Users** in t
 | Read only | Browse, search, preview, download and manage personal stars. |
 | Read and edit | Also create folders, upload, save scans, move, rename and delete within that location. The host and file server still enforce their own permissions. |
 
-Use **Edit** to change access. Remove a local folder with the **×** control or set a share to **No access**. Saving changes, resetting a password, disabling or deleting an account ends that user's sessions. Deleting an account leaves files in place. Recreating the username gives the new account its own identity and history.
+Use **Edit** to change access. Remove a local folder with the **×** control or set a share to **No access**. Choose **Save changes** to apply the selection. Saving changes, resetting a password, disabling or deleting an account ends that user's sessions. Deleting an account leaves files in place. Recreating the username gives the new account its own identity and history.
 
 The app stores local account records, Argon2id password hashes and access assignments in `private/auth/accounts.db`. Keep this directory private and back it up with the other authentication files. A local folder grant checks its path and filesystem identity on access. If you move or replace the folder, remove the old grant, save the change, then grant the intended folder. Revoke grants before changing storage or reusing a share ID. Filesystems without creation timestamps rely on device and inode checks, which can be reused.
 
 For automatic OpenID registration, set `AUTH_MODE=both` and `OIDC_AUTO_REGISTER=true` with a configured provider. Leave the two global role lists empty for per-user permissions. Have the person choose **Continue with OpenID** once. After successful authentication their account appears in **Users** with no file access. Choose **Refresh users** if the panel was already open.
 
-Choose **Edit**, verify the exact issuer and subject with the identity provider, then assign folders and shares. Users sign in again after a permission change. Display names can be identical across accounts. OpenID accounts have no local password. **Disable** blocks future sign-ins. **Delete** removes the grants and allows a fresh registration while automatic registration is enabled.
+Choose **Edit**, verify the exact issuer and subject with the identity provider, then assign folders and shares. Users sign in again after a permission change. Display names can be identical across accounts. OpenID accounts have no local password. Turning off **Allow sign-in** signs the person out of Filebrowser and blocks access here until you enable them again. Their identity provider account and saved assignments remain intact. **Delete** removes the grants and allows a fresh registration while automatic registration is enabled.
+
+### Make someone an administrator
+
+In **Users**, choose **Edit**, check **Administrator** and choose **Save changes**. You can also check **Administrator** while creating a local account. The person must sign in again to use the new role. New and existing users keep their previous permissions unless you promote them.
+
+Administrators can manage other users and administrators, including promoting, demoting, disabling and deleting accounts. They can access all local files and eligible shares, including new shares, and make changes wherever storage permits. Clearing **Administrator** restores the person's saved folder and share assignments. The original administrator configured by `LOCAL_USERNAME` stays outside the managed list. Other administrators cannot change that account or its password.
+
+If a deployment explicitly marks any share `local_only`, OpenID administrators cannot access those shares, manage accounts with those grants, or create or take over a local administrator with access to them.
 
 ## Smart Scan
 
@@ -95,7 +103,7 @@ Set `DATA_DIR` or `DATA_VOLUME` in `.env` to choose the primary storage for uplo
 
 Relative paths start at the project directory. For a drive or share, mount it on the Docker host first. Select an existing subfolder that exists only on that drive so an absent mount cannot redirect writes to the host disk. Confirm the filesystem supports Linux atomic no-replace rename. For a [Docker volume](https://docs.docker.com/reference/compose-file/volumes/#external), use the exact name shown by `docker volume ls`. Compose requires the volume to exist and leaves ownership and contents intact.
 
-Grant `RUN_UID` and `RUN_GID` access to the chosen storage. The source must be writable for uploads and scanning. Keep application code, credentials, databases and system directories outside the shared root. The administrator and configured global OpenID readers and writers can browse the primary root. Managed users see only assigned subfolders.
+Grant `RUN_UID` and `RUN_GID` access to the chosen storage. The source must be writable for uploads and scanning. Keep application code, credentials, databases and system directories outside the shared root. Administrators and configured global OpenID readers and writers can browse the primary root. Regular managed users see only assigned subfolders.
 
 Apply the change from the project directory. This signs out active sessions.
 
@@ -116,7 +124,7 @@ FILE_LOCATIONS='[{"id":"team","label":"Team","filesystem":"cifs","source":"//nas
 
 - Each `id` selects a direct child of `LOCATIONS_DIR`. Use 1–64 lowercase letters, digits, underscores or hyphens, starting with a letter or digit. Keep IDs and display labels unique. The ID `local` is reserved. Use a new ID when replacing a share to avoid inheriting old history. Up to 128 extra locations are supported.
 - Extra locations default to read-only for the administrator and global OpenID roles. Set `writable` to `true` to allow writers to make changes where the server permits. All requests to an SMB share use its host mount credentials. Enforce server permissions there, including access to trash by other SMB clients.
-- For shares you want to assign individually, add `"require_grant":true` to each entry. The administrator can assign these shares to managed local and OpenID users. Global OpenID roles cannot access them. Use `"local_only":true` to exclude all OpenID accounts, including those with previous assignments. Managed accounts always require a grant.
+- For shares you want to assign individually, add `"require_grant":true` to each entry. Administrators can access these shares and assign them to managed local and OpenID users. Global OpenID roles cannot access them. Use `"local_only":true` to exclude all OpenID accounts, including those with previous assignments. Regular managed accounts always require a grant.
 - For a network share, specify both `filesystem` (`cifs`, `smb3`, `nfs` or `nfs4`) and the exact `source` as mounted. Check with `findmnt --mountpoint /srv/filebrowser-shares/team -o FSTYPE,SOURCE`. These checks prevent writes into a missing mount's local directory or a different export. Leaving both fields out allows ordinary directories.
 - The web container receives the parent directory at `/shares` with one-way mount propagation (`rslave`). Use a host filesystem with shared propagation so newly mounted shares reach the running service. Keep host credentials, app state and unrelated mounts outside this directory. The scanner has no access to it.
 - After sign-in, choose **Local files** above the file list or use **Location** in the sidebar. Choose a share before uploading or scanning. **Save to** chooses a folder within that location. Moves, search, stars and history stay within one location. If a share is unavailable, choose **Retry** after restoring the host mount, or switch back to **Local files**.

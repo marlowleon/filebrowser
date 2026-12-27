@@ -18,7 +18,8 @@ from starlette.concurrency import run_in_threadpool as offload
 from starlette.requests import ClientDisconnect
 
 from . import scan_client
-from .auth import Auth, audit, new_password, valid_csrf
+from .accounts import Account
+from .auth import Auth, Session, audit, new_password, valid_csrf
 from .library import Library
 from .locations import accessible, locations, validate_grants
 from .storage import Storage, StorageError
@@ -291,11 +292,35 @@ def create_app(
     def logout(request: Request, response: Response):
         return auth.logout(request, response)
 
+    local_only = {key for key, root in roots.items() if root.local_only}
+
+    def visible_account(actor: Session, account: Account) -> bool:
+        # A password reset must not turn a local account into a way to reach
+        # private storage that the acting OpenID administrator cannot access.
+        if actor.local:
+            return True
+        if account.admin and not account.issuer and local_only:
+            return False
+        return all(grant.location not in local_only for grant in account.grants)
+
+    def editable_account(actor: Session, fields: dict) -> Account:
+        account = auth.accounts.existing(fields)
+        if not visible_account(actor, account):
+            raise HTTPException(403, "This account has local-only access.")
+        return account
+
     @app.get("/api/admin/users")
     def users(request: Request):
         session = request.state.session
+        accounts = auth.accounts.users()
+        recheck(request)
         return {
-            "users": auth.accounts.users(),
+            "canManageLocalAdmins": session.local or not local_only,
+            "users": [
+                account.public()
+                for account in accounts
+                if visible_account(session, account)
+            ],
             "locations": [
                 {**access.profile(session), "localOnly": access.location.local_only}
                 for access in accessible(roots, session).values()
@@ -311,14 +336,28 @@ def create_app(
             required.update({"id", "revision"})
         else:
             required.add("password")
-        if not required <= fields.keys() or fields.keys() - required - {"password"}:
+        if not required <= fields.keys() or fields.keys() - required - {
+            "password",
+            "admin",
+        }:
             raise HTTPException(400, "Invalid user settings.")
-        previous = auth.accounts.existing(fields) if editing else None
+        session = request.state.session
+        previous = editable_account(session, fields) if editing else None
+        admin = fields.get("admin", previous.admin if previous else False)
+        if type(admin) is not bool:
+            raise HTTPException(400, "Invalid account role.")
         oidc = bool(previous and previous.issuer)
+        if admin and not oidc and not session.local and local_only:
+            raise HTTPException(
+                403, "Local administrators have access to local-only shares."
+            )
         if oidc and "password" in fields:
             raise HTTPException(400, "OpenID accounts cannot have local passwords.")
         grants = validate_grants(
-            fields["grants"], roots, previous.grants if previous else (), oidc=oidc
+            fields["grants"],
+            roots,
+            previous.grants if previous else (),
+            oidc=oidc or not session.local,
         )
         with auth.credential_check():
             recheck(request)
@@ -327,10 +366,17 @@ def create_app(
             else:
                 hashed = auth.hasher.hash(new_password(fields.get("password")))
             key = auth.accounts.create_or_update(
-                fields["username"], fields["enabled"], hashed, grants, previous
+                fields["username"],
+                fields["enabled"],
+                hashed,
+                grants,
+                previous,
+                admin=admin,
             )
             auth.revoke_account(key)
         actor = request.state.session.user
+        if admin != bool(previous and previous.admin):
+            audit("user.promoted" if admin else "user.demoted", actor, key)
         if not previous:
             audit("user.created", actor, key)
         else:
@@ -351,7 +397,7 @@ def create_app(
             raise HTTPException(400, "Select the account to delete.")
         with auth.credential_check():
             recheck(request)
-            previous = auth.accounts.existing(fields)
+            previous = editable_account(request.state.session, fields)
             auth.accounts.delete(previous)
             auth.revoke_account(previous.id)
         audit("user.deleted", request.state.session.user, previous.id)

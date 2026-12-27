@@ -82,10 +82,15 @@ class Session:
     account_id: str = ""
     grants: tuple[Grant, ...] = ()
     global_role: bool = False
+    managed_admin: bool = False
+
+    @property
+    def owner(self) -> bool:
+        return self.local and not self.account_id
 
     @property
     def admin(self) -> bool:
-        return self.local and not self.account_id
+        return self.owner or self.managed_admin
 
 
 def new_password(value: object) -> str:
@@ -117,9 +122,8 @@ class Auth:
                 or not self.username.isprintable()
             ):
                 raise ValueError("Check local login configuration")
-        self.accounts = Accounts(
-            directory, self.username if self.mode != "oidc" else None
-        )
+        # Keep the original administrator's name reserved even in OpenID-only mode.
+        self.accounts = Accounts(directory, self.username)
         if self.mode != "local":
             from openid_tool import config_from_env
 
@@ -187,7 +191,7 @@ class Auth:
         )
         if account:
             identity = ["managed", account.id]
-            write = any(grant.writable for grant in account.grants)
+            write = account.admin or any(grant.writable for grant in account.grants)
         now = time.monotonic()
         session = Session(
             digest(json.dumps(identity)),
@@ -204,6 +208,7 @@ class Auth:
             global_role=bool(sub)
             and account is None
             and (sub in self.writers or sub in self.readers),
+            managed_admin=bool(account and account.admin),
         )
         with self.lock:
             self.sessions.pop(session_key(request), None)
@@ -232,7 +237,7 @@ class Auth:
             self.sessions = {
                 k: s
                 for k, s in self.sessions.items()
-                if s.account_id != key or (not key and not s.admin)
+                if s.account_id != key or (not key and not s.owner)
             }
 
     def local(
@@ -245,7 +250,7 @@ class Auth:
         password = fields.get("password")
         name = fields.get("username")
         if change:
-            name = self.username if current.admin else current.name
+            name = self.username if current.owner else current.name
         if not isinstance(password, str) or not 1 <= len(password) <= 512:
             raise HTTPException(400, "Enter a valid password.")
         with self.credential_check():
@@ -272,7 +277,12 @@ class Auth:
                 new_hash = self.hasher.hash(new)
                 if account:
                     self.accounts.create_or_update(
-                        account.username, True, new_hash, account.grants, account
+                        account.username,
+                        True,
+                        new_hash,
+                        account.grants,
+                        account,
+                        admin=account.admin,
                     )
                 else:
                     temp = self.file.with_name("hash-" + secrets.token_hex(12))

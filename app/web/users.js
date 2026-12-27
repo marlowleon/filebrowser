@@ -11,7 +11,7 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
   const notice = el("div", "userNotice");
   notice.setAttribute("role", "status");
   panel.content.append(toolbar, notice, list);
-  let users = [], locations = [];
+  let users = [], locations = [], canManageLocalAdmins = false;
 
   function allowedLocations(account) {
     return account?.oidc ? locations.filter((item) => !item.localOnly) : locations;
@@ -68,6 +68,7 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
       if (!panel.dialog.open) return;
       users = data.users;
       locations = data.locations;
+      canManageLocalAdmins = data.canManageLocalAdmins;
       if (message) search.input.value = "";
       notice.textContent = message;
       add.disabled = false;
@@ -84,7 +85,7 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
     list.replaceChildren();
     const term = search.input.value.trim().toLowerCase();
     const matches = users.filter((u) =>
-      [u.username, u.oidc ? "OpenID" : "Local", u.oidc?.issuer, u.oidc?.subject].some(
+      [u.username, u.oidc ? "OpenID" : "Local", u.oidc?.issuer, u.oidc?.subject, u.admin ? "Administrator" : "User"].some(
         (value) => value?.toLowerCase().includes(term),
       ),
     );
@@ -111,7 +112,13 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
         subject.title = oidc.subject;
         meta.append(subject);
       }
-      meta.append(el("span", "", !count ? "No file access" : count === 1 ? "1 location" : count + " locations"));
+      if (account.admin) {
+        const role = el("span", "adminMark", "Administrator");
+        role.prepend(glyph("shield-check"));
+        meta.append(role);
+      } else {
+        meta.append(el("span", "", !count ? "No file access" : count === 1 ? "1 location" : count + " locations"));
+      }
       details.append(name, meta);
       const actions = el("div", "userActions");
       const toggle = enabled ? "Disable" : "Enable";
@@ -146,8 +153,8 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
 
   // The revision sent by the server is required for every account change.
   function fields(account) {
-    const { id, revision, username, enabled } = account;
-    return { id, revision, username, enabled, grants: allowedGrants(account) };
+    const { id, revision, username, enabled, admin } = account;
+    return { id, revision, username, enabled, admin, grants: allowedGrants(account) };
   }
 
   function submit(editor, label, payload, message, { danger = false, remove = false } = {}) {
@@ -191,7 +198,7 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
     if (oidc) editor.content.append(openIDDetails(account));
     const question = oidc ? {
       Delete: "Deleting removes this account and its assignments. The user can register again if registration is open. Disable the account to block future sign-ins.",
-      Disable: "Block OpenID sign-in for this account until you enable it again? Its folder and share assignments will be kept.",
+      Disable: "Sign this person out of Filebrowser and block sign-in here? Their OpenID account and saved permissions will stay intact.",
       Enable: "Allow this OpenID account to sign in again with its assigned access?",
     } : {
       Delete: "Delete “" + username + "” and remove their access? Their files will remain in place.",
@@ -252,7 +259,7 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
     let username;
     if (account?.oidc) {
       content.append(openIDDetails(account));
-      identity.append(el("small", "", "Disable this account to block OpenID sign-in."));
+      identity.append(el("small", "", "Turning this off signs the user out and blocks access to Filebrowser. Their OpenID account stays active."));
     } else {
       username = inputField(identity, "Username", "text", "username");
       username.value = account?.username || "";
@@ -266,11 +273,36 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
     enabled.type = "checkbox";
     enabled.name = "enabled";
     enabled.checked = account?.enabled ?? true;
-    state.append(enabled, "Enabled");
+    state.append(enabled, account?.oidc ? "Allow sign-in" : "Enabled");
     identity.append(state);
     content.append(identity);
     const password = account ? null : passwords(editor);
-    const access = permissions(editor, account ? allowedGrants(account) : [], allowedLocations(account));
+    const admin = el("input");
+    admin.type = "checkbox";
+    admin.name = "admin";
+    admin.setAttribute("aria-label", "Administrator");
+    admin.checked = !!account?.admin;
+    const role = el("label", "adminChoice");
+    const description = el("span");
+    const title = el("strong", "", "Administrator");
+    title.prepend(glyph("shield-check"));
+    description.append(title, el("small", "", "Can manage users and other admins, access all local files and eligible shares, and edit wherever storage allows."));
+    role.append(admin, description);
+    role.hidden = !account?.oidc && !canManageLocalAdmins;
+    const assignments = el("div");
+    content.append(role, assignments);
+    const saved = account ? allowedGrants(account) : [];
+    const { all, summary } = permissions({ ...editor, content: assignments }, saved, allowedLocations(account));
+    const adminNotice = el("small", "grantSummary", saved.length
+      ? "Removing administrator rights will restore this user’s saved folder and share assignments."
+      : "Removing administrator rights will leave this user without file access until you assign locations.");
+    editor.foot.before(adminNotice);
+    function showRole() {
+      assignments.hidden = summary.hidden = admin.checked;
+      adminNotice.hidden = !admin.checked;
+    }
+    admin.onchange = showRole;
+    showRole();
     submit(editor, account ? "Save changes" : "Create user", () => {
       if (!account && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(username.value)) {
         username.focus();
@@ -279,7 +311,8 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
       return {
         ...(account ? fields(account) : { username: username.value, password: password() }),
         enabled: enabled.checked,
-        grants: access(),
+        admin: admin.checked,
+        grants: admin.checked ? saved : all(),
       };
     }, account ? "Changes saved." : "User added.");
   }
@@ -293,7 +326,7 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
       if (grant.location === "local") continue;
       selected.set(grant.location, grant);
       if (!shares.some((item) => item.id === grant.location))
-        shares.push({ id: grant.location, label: grant.location + " (unavailable)", writable: false });
+        shares.push({ id: grant.location, label: grant.location + " (unavailable)", writable: false, unavailable: true });
     }
     const summary = el("small", "grantSummary");
     summary.setAttribute("role", "status");
@@ -369,23 +402,67 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
       heading.append(el("h3", "", "Network shares"));
       const search = searchField("Find a share");
       if (shares.length > 5) heading.append(search.field);
-      content.append(heading, shareList);
+      const bulk = el("div", "shareBulk");
+      bulk.setAttribute("role", "group");
+      bulk.setAttribute("aria-label", "Change access for all matching network shares");
+      const count = el("small");
+      count.setAttribute("role", "status");
+      const selectAll = button("Select all", "check-check", () => apply("select"), "");
+      const read = button("Read only", "", () => apply("read"), "");
+      const edit = button("Read and edit", "", () => apply("edit"), "");
+      const clear = button("Clear", "", () => apply("none"), "plain");
+      selectAll.title = "Give read access to unselected matches and keep existing edit access";
+      read.title = "Set all matching shares to read only";
+      edit.title = "Allow edits on writable matches and reading on the rest";
+      clear.title = "Remove access to all matching shares";
+      bulk.append(selectAll, read, edit, clear, count);
+      content.append(heading, bulk, shareList);
+
+      // Only the current filter's available shares participate. Store individual
+      // grants so newly configured shares never inherit a bulk selection.
+      const visible = new Map();
+      function updateBulk() {
+        const matches = [...visible.keys()];
+        const chosen = matches.filter((share) => selected.has(share.id)).length;
+        const writable = matches.filter((share) => share.writable).length;
+        const scope = search.input.value.trim() ? "Filtered · " : "";
+        count.textContent = scope + chosen + " of " + matches.length + " selected · " + writable + " editable";
+        selectAll.disabled = chosen === matches.length;
+        read.disabled = !matches.length;
+        edit.disabled = !writable;
+        clear.disabled = !chosen;
+      }
+
+      function setAccess(share, value) {
+        if (value === "none") selected.delete(share.id);
+        else selected.set(share.id, { location: share.id, path: "", writable: value === "edit" });
+      }
+
+      function apply(action) {
+        for (const [share, value] of bulkShareChanges(visible.keys(), selected, action)) {
+          setAccess(share, value);
+          visible.get(share).value = value;
+        }
+        updateBulk();
+        describe();
+      }
+
       function displayShares() {
         const term = search.input.value.trim().toLocaleLowerCase();
         shareList.replaceChildren();
+        visible.clear();
         for (const share of shares) {
           if (!share.label.toLocaleLowerCase().includes(term)) continue;
           const row = el("div", "grantRow");
-          row.append(
-            glyph("network"),
-            el("bdi", "grantLabel", share.label),
-            level(share.label, share, selected.get(share.id), (value) => {
-              if (value === "none") selected.delete(share.id);
-              else selected.set(share.id, { location: share.id, path: "", writable: value === "edit" });
-            }),
-          );
+          const select = level(share.label, share, selected.get(share.id), (value) => {
+            setAccess(share, value);
+            updateBulk();
+          });
+          if (!share.unavailable) visible.set(share, select);
+          row.append(glyph("network"), el("bdi", "grantLabel", share.label), select);
           shareList.append(row);
         }
+        updateBulk();
         if (!shareList.childElementCount) shareList.append(el("small", "", "No matching shares."));
       }
       search.input.oninput = displayShares;
@@ -393,11 +470,23 @@ export function showUsers({ api, post, modal, button, el, glyph, chooseFolder })
     }
     describe();
     foot.before(summary);
-    return all;
+    return { all, summary };
   }
 
   search.input.oninput = display;
   panel.dialog.showModal();
   search.input.focus();
   load();
+}
+
+// Return only the matching shares whose draft permissions should be set.
+export function bulkShareChanges(matches, selected, action) {
+  const changes = [];
+  for (const share of matches) {
+    if (share.id === "local" || share.unavailable) continue;
+    if (action === "select" && selected.has(share.id)) continue;
+    const value = action === "none" ? "none" : action === "edit" && share.writable ? "edit" : "read";
+    changes.push([share, value]);
+  }
+  return changes;
 }

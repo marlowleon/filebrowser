@@ -15,10 +15,10 @@ from fastapi import HTTPException
 _USERNAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _CONFLICT = "This account has changed. Reopen Users and try again."
 _USERS = """
-    SELECT id, username, enabled, revision, grants, password_hash, '' AS issuer, '' AS subject
+    SELECT id, username, enabled, revision, grants, password_hash, '' AS issuer, '' AS subject, admin
       FROM accounts
     UNION ALL
-    SELECT id, username, enabled, revision, grants, '' AS password_hash, issuer, subject
+    SELECT id, username, enabled, revision, grants, '' AS password_hash, issuer, subject, admin
       FROM oidc_accounts
 """
 
@@ -44,12 +44,14 @@ class Account:
     password_hash: str = field(repr=False)
     issuer: str = ""
     subject: str = ""
+    admin: bool = False
 
     def public(self) -> dict:
         info = {
             "id": self.id,
             "username": self.username,
             "enabled": self.enabled,
+            "admin": self.admin,
             "revision": self.revision,
             "grants": [grant.public() for grant in self.grants],
         }
@@ -68,11 +70,12 @@ def _account(row: sqlite3.Row) -> Account:
         row["password_hash"],
         row["issuer"],
         row["subject"],
+        row["admin"] == 1,
     )
 
 
 class Accounts:
-    def __init__(self, directory: Path, admin: str | None):
+    def __init__(self, directory: Path, admin: str):
         self.db = directory / "accounts.db"
         self.admin = admin
         with suppress(FileExistsError):
@@ -98,6 +101,16 @@ class Accounts:
                    UNIQUE (issuer, client_id, subject)
                 )"""
             )
+            # The same migration applies to new databases and existing deployments.
+            # Every pre-existing account and first OpenID sign-in starts as a user.
+            conn.execute("BEGIN IMMEDIATE")
+            for table in ("accounts", "oidc_accounts"):
+                columns = conn.execute(f"PRAGMA table_info({table})")
+                if "admin" not in {column["name"] for column in columns}:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN admin INTEGER NOT NULL "
+                        "DEFAULT 0 CHECK (admin IN (0, 1))"
+                    )
         if admin and self.find(admin):
             raise ValueError("LOCAL_USERNAME conflicts with a managed account.")
 
@@ -112,11 +125,10 @@ class Accounts:
         except sqlite3.Error:
             raise HTTPException(503, "Account storage unavailable.") from None
 
-    def users(self) -> list[dict]:
+    def users(self) -> list[Account]:
         with self._connection() as conn:
             return [
-                _account(row).public()
-                for row in conn.execute(_USERS + " ORDER BY username")
+                _account(row) for row in conn.execute(_USERS + " ORDER BY username")
             ]
 
     def find(self, username: str) -> Account | None:
@@ -171,10 +183,12 @@ class Accounts:
         password_hash: str,
         grants: tuple[Grant, ...],
         previous: Account | None,
+        *,
+        admin: bool,
     ) -> str:
         if previous and previous.username != username:
             raise HTTPException(400, "Usernames cannot be changed.")
-        if type(enabled) is not bool:
+        if type(enabled) is not bool or type(admin) is not bool:
             raise HTTPException(400, "Invalid account settings.")
         data = json.dumps([asdict(grant) for grant in grants])
         if previous and previous.issuer:
@@ -182,9 +196,9 @@ class Accounts:
                 raise HTTPException(400, "OpenID accounts cannot have local passwords.")
             with self._connection() as conn:
                 changed = conn.execute(
-                    """UPDATE oidc_accounts SET enabled=?, grants=?, revision=revision+1
+                    """UPDATE oidc_accounts SET enabled=?, grants=?, admin=?, revision=revision+1
                        WHERE id=? AND revision=?""",
-                    (enabled, data, previous.id, previous.revision),
+                    (enabled, data, admin, previous.id, previous.revision),
                 )
                 if changed.rowcount != 1:
                     raise HTTPException(409, _CONFLICT)
@@ -202,14 +216,15 @@ class Accounts:
             if previous is None:
                 key = secrets.token_hex(16)
                 conn.execute(
-                    "INSERT INTO accounts (id,username,password_hash,enabled,revision,grants) VALUES (?,?,?,?,1,?)",
-                    (key, username, password_hash, enabled, data),
+                    """INSERT INTO accounts (id,username,password_hash,enabled,revision,grants,admin)
+                       VALUES (?,?,?,?,1,?,?)""",
+                    (key, username, password_hash, enabled, data, admin),
                 )
                 return key
             changed = conn.execute(
-                """UPDATE accounts SET enabled=?, password_hash=?, grants=?, revision=revision+1
+                """UPDATE accounts SET enabled=?, password_hash=?, grants=?, admin=?, revision=revision+1
                    WHERE id=? AND revision=?""",
-                (enabled, password_hash, data, previous.id, previous.revision),
+                (enabled, password_hash, data, admin, previous.id, previous.revision),
             )
             if changed.rowcount != 1:
                 raise HTTPException(409, _CONFLICT)

@@ -12,6 +12,7 @@ from pathlib import PurePosixPath
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from . import office
 from .auth import audit
 from .library import Library
 from .scan_client import check_peer
@@ -88,12 +89,23 @@ def resources() -> Iterator[ExitStack]:
         yield stack
 
 
-def _worker(stack: ExitStack, fd: int, op: str, page: int, start: float):
+def _worker(
+    stack: ExitStack,
+    fd: int,
+    op: str,
+    page: int,
+    start: float,
+    sheet: int = 1,
+    column: int = 1,
+):
     conn = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
     conn.settimeout(2)
     conn.connect(SOCKET)
     check_peer(conn)
-    data = json.dumps({"op": op, "page": page, "start": start}, allow_nan=False)
+    fields = {"op": op, "page": page, "start": start}
+    if op in office.EXCEL:
+        fields.update(sheet=sheet, column=column)
+    data = json.dumps(fields, allow_nan=False)
     message = data.encode() + b"\n"
     if socket.send_fds(conn, [message], [fd]) != len(message):
         raise ValueError
@@ -141,14 +153,72 @@ def _stream(reader: BufferedReader, authorized: Callable[[], bool]):
         return
 
 
+def _grid(reader: BufferedReader, sheet: int, page: int, column: int) -> Response:
+    """Only return a bounded grid of strings and navigation metadata."""
+    data = reader.read(office.GRID_LIMIT + 1)
+    if len(data) > office.GRID_LIMIT:
+        raise ValueError
+    grid = json.loads(data)
+    if not isinstance(grid, dict) or grid.get("status") != 200:
+        raise ValueError
+    names, rows = grid.get("sheets"), grid.get("rows")
+    if (
+        not isinstance(names, list)
+        or not sheet <= len(names) <= office.MAX_SHEETS
+        or not all(isinstance(name, str) and 0 < len(name) <= 255 for name in names)
+        or not isinstance(rows, list)
+        or not 1 <= len(rows) <= office.ROWS
+        or not isinstance(rows[0], list)
+        or not 1 <= len(rows[0]) <= office.COLUMNS
+        or not all(
+            isinstance(row, list)
+            and len(row) == len(rows[0])
+            and all(isinstance(cell, str) and len(cell) <= 32768 for cell in row)
+            for row in rows
+        )
+    ):
+        raise ValueError
+    pages, columns = grid.get("pages"), grid.get("columns")
+    if (
+        type(pages) is not int
+        or not page <= pages <= office.ROW_PAGES
+        or type(columns) is not int
+        or not column <= columns <= office.COLUMN_PAGES
+        or (page - 1) * office.ROWS + len(rows) > office.MAX_ROW
+    ):
+        raise ValueError
+    return JSONResponse(
+        {
+            "sheets": names,
+            "sheet": sheet,
+            "page": page,
+            "pages": pages,
+            "column": column,
+            "columns": columns,
+            "rows": rows,
+            "startRow": (page - 1) * office.ROWS + 1,
+            "startColumn": (column - 1) * office.COLUMNS + 1,
+        }
+    )
+
+
 def _convert(
-    stack: ExitStack, fd: int, op: str, page: int, start: float, authorized
+    stack: ExitStack,
+    fd: int,
+    op: str,
+    page: int,
+    start: float,
+    authorized,
+    sheet: int,
+    column: int,
 ) -> Response:
     try:
-        header, reader = _worker(stack, fd, op, page, start)
+        header, reader = _worker(stack, fd, op, page, start, sheet, column)
+        if op in office.EXCEL:
+            return _grid(reader, sheet, page, column)
         if op == "info":
             return _info(header)
-        media = _TYPES[op]
+        media = _TYPES["pdf" if op in office.WORD else op]
         if op in {"video", "audio"}:
             return StreamingResponse(_stream(reader, authorized), media_type=media)
         pages = header.get("pages", 1)
@@ -195,10 +265,14 @@ def serve(
     op: str,
     page: int,
     start: float,
+    sheet: int = 1,
+    column: int = 1,
 ) -> Response:
     ext = PurePosixPath(path).suffix.lower().lstrip(".")
     if not (
         op == "bytes"
+        or (op == "word" and ext in office.WORD)
+        or (op == "sheet" and ext in office.EXCEL)
         or (op == "pdf" and ext == "pdf")
         or (op == "heic" and ext in {"heic", "heif", "hif"})
         or (op in {"video", "info"} and ext in _VIDEO)
@@ -207,8 +281,11 @@ def serve(
         raise HTTPException(415, "Unsupported file type for this preview.")
     if (
         page < 1
-        or (op != "bytes" and page > 10000)
-        or (page != 1 and op not in {"bytes", "pdf"})
+        or (op != "bytes" and page > (office.ROW_PAGES if op == "sheet" else 10000))
+        or (page != 1 and op not in {"bytes", "pdf", "word", "sheet"})
+        or not 1 <= sheet <= office.MAX_SHEETS
+        or not 1 <= column <= office.COLUMN_PAGES
+        or (op != "sheet" and (sheet != 1 or column != 1))
     ):
         raise HTTPException(400, "Invalid page.")
     if not 0 <= start <= 604800 or (start and op not in {"video", "audio"}):
@@ -223,12 +300,26 @@ def serve(
         if op == "bytes":
             result = _block(fd, size, page)
         else:
-            if (op == "pdf" and size > 256 << 20) or (op == "heic" and size > 64 << 20):
+            document = op in {"word", "sheet"}
+            if (
+                (op == "pdf" and size > 256 << 20)
+                or (op == "heic" and size > 64 << 20)
+                or (document and size > office.INPUT_LIMIT)
+            ):
                 raise HTTPException(413, _ERRORS[413])
-            result = _convert(stack, fd, op, page, start, authorized)
+            result = _convert(
+                stack,
+                fd,
+                ext if document else op,
+                page,
+                start,
+                authorized,
+                sheet,
+                column,
+            )
     if not authorized():
         raise HTTPException(401, "Please sign in again.")
-    if op != "info" and page == 1 and not start:
+    if op != "info" and page == sheet == column == 1 and not start:
         library.record(user, path)
         if not authorized():
             raise HTTPException(401, "Please sign in again.")

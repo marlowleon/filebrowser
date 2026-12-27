@@ -3,7 +3,7 @@
 A self-hosted browser for local files and mounted network shares. The web app serves HTTPS on port 5555. Separate offline workers handle document scanning and media previews. This project is an independent Python implementation inspired by [File Browser](https://github.com/filebrowser/filebrowser). It uses its own API, configuration and identity store.
 
 - Browse folders, search names recursively, upload by drag and drop, download, rename, move, create folders and delete files or empty folders.
-- Open images, PDFs, audio, video and text in the browser. Download the original file separately.
+- Open Word documents, Excel workbooks, images, PDFs, audio, video and text in the browser. Download the original file separately.
 - Switch locations and search each one independently. Each location has its own stars, recent activity and scan history for each account.
 - Let people register with OpenID Connect alongside local accounts. Assign read or edit access to selected shares and folders per user.
 - Switch between light, dark and device themes at sign-in or under **Theme** in the sidebar. The default follows your device. Your choice is saved in this browser.
@@ -70,9 +70,15 @@ Select a file name or choose **Preview** in its menu. Viewers use the same read 
 | PNG, JPEG, GIF, WebP, AVIF, BMP, ICO | Browser image viewer with zoom and fit controls. **Smart Scan** is available for eligible photos. |
 | Apple HEIC and HEIF | The offline worker converts a still image to JPEG for display. |
 | PDF | Read one rendered page at a time. Select a page number, use the arrows or zoom in. Text selection, interactive forms and password entry are unavailable. |
+| Word (.docx, Word 97–2003 .doc) | Read rendered pages, move between them and zoom in. The worker converts a temporary copy with LibreOffice Writer. Fonts and page breaks can differ from Microsoft Word. |
+| Excel (.xlsx, .xlsm, .xls) | Choose a visible worksheet, browse rows and columns, or enter a cell address such as **AI121** and press Enter. Select a cell to read its value above the grid. |
 | MP4, QuickTime MOV, WebM, MKV, HEVC/H.265 and other common video formats | Play in the browser. **Compatibility mode** converts video to a WebM stream with VP8 and Opus if native playback fails. A separate seek bar jumps within the source when its duration is available. |
 | MP3, WAV, AAC, M4A, FLAC, Ogg and other common audio formats | Play in the browser with an MP3 conversion option for incompatible audio. |
-| Text, source code and other files | Read plain text or inspect binary data as hexadecimal in 32 KiB sections. The viewer displays markup literally. It does not render proprietary document formats or run scripts. |
+| Text, source code and other files | Read plain text or inspect binary data as hexadecimal in 32 KiB sections. The viewer displays markup literally. |
+
+Office previews are read-only and run on your server. The worker does not execute macros, follow external links or recalculate spreadsheet formulas. Excel shows saved results, or formula text in modern workbooks when no saved result exists. The grid shows cell data with common number and date formats. Charts, styling and merged-cell layouts may differ or be absent. Hidden sheets are omitted from the picker. Anyone with read access can still download the entire workbook.
+
+Office input is limited to 32 MiB per file. Password-protected files, unsupported embedded objects, active Word content and excessively large expanded archives can prevent preview. Excel supports up to 256 sheets and loads up to 100 rows by 32 columns per request. The worker shortens long values with an ellipsis if needed to keep a grid response under 2 MiB.
 
 The browser requests byte ranges for native playback. Converted streams depend on browser codec support and server capacity. The preview worker accepts two simultaneous jobs and has no network, credentials or storage mounts. The web service sends it an open read-only file descriptor after checking the selected location. PDF rendering supports up to 256 MiB and 10,000 pages, HEIC input up to 64 MiB, and rendered images up to 16 MiB each. Converted video is limited to 1280 × 720 at up to 30 fps. A conversion stream can run for up to six hours. Originals stay unchanged.
 
@@ -190,19 +196,27 @@ Test provider sign-in, sign-out and permissions in a separate browser while `bot
 
 ## Development
 
-Use Linux and Python 3.12. The OCR test uses `/usr/bin/tesseract` with English language data. CI tests the scanner and preview worker inside their respective images, including FFmpeg, Poppler and libheif conversions.
+Use Linux and Python 3.12. The OCR test uses `/usr/bin/tesseract` with English language data. CI tests the scanner and preview worker inside their respective images, including FFmpeg, Poppler, libheif, LibreOffice Writer and the Excel readers.
 
 ```sh
 python3.12 -m venv .venv
 . .venv/bin/activate
-pip install --require-hashes --only-binary=:all: -r requirements.txt -r scan.txt
+pip install --require-hashes --only-binary=:all: -r requirements.txt -r scan.txt -r preview.txt
 pip install httpx==0.29.0 ruff==0.17.8 mypy==2.5.0 pip-audit==2.10.1
-python -W error -m unittest discover -v
+python -W error -m unittest -v tests.test_api tests.test_users tests.test_storage tests.test_library tests.test_inline tests.test_viewer tests.test_compose
+docker build --target scan -t scan-test .
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777,size=256m -v "$PWD/tests:/srv/tests:ro" \
+  scan-test python -W error -m unittest -v tests.test_scanner tests.test_worker
+docker build --target preview -t preview-test .
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777,size=192m -v "$PWD/tests:/srv/tests:ro" \
+  preview-test python -W error -m unittest -v tests.test_preview_worker tests.test_word_preview tests.test_sheet_preview
 node --test tests/*.test.mjs
 ruff format --check app tests
 ruff check app tests
 mypy --ignore-missing-imports --check-untyped-defs app tests
-pip-audit --disable-pip --no-deps -r requirements.txt -r scan.txt
+pip-audit --disable-pip --no-deps -r requirements.txt -r scan.txt -r preview.txt
 ```
 
 To refresh the lock files, review the `.in` files, then run `uv pip compile --no-header --generate-hashes --python-version 3.12 requirements.in -o requirements.txt` and the corresponding command for `scan.in`. The tests simulate the OpenID client. A deployment needs separate verification with its registered provider.

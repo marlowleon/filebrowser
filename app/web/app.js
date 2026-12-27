@@ -438,12 +438,16 @@ function fileIcon(file) {
     type = "file-image";
     box.classList.add("pic");
   } else if (name.endsWith(".pdf")) box.classList.add("pdf");
-  else if (/\.(zip|7z|tar|gz|rar)$/.test(name)) {
+  else if (kind === "word") box.classList.add("word");
+  else if (kind === "sheet") {
+    type = "file-spreadsheet";
+    box.classList.add("sheet");
+  } else if (/\.(zip|7z|tar|gz|rar)$/.test(name)) {
     type = "file-archive";
     box.classList.add("zip");
   } else if (kind === "audio") type = "file-music";
   else if (kind === "video") type = "file-video";
-  else if (/\.(csv|xls|xlsx)$/.test(name)) type = "file-spreadsheet";
+  else if (/\.csv$/.test(name)) type = "file-spreadsheet";
   box.append(glyph(type));
   return box;
 }

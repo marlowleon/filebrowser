@@ -4,6 +4,7 @@
 !app/web/
 !app/web/**
 !requirements.txt
+!preview.txt
 !scan.txt
 !tests/
 !tests/*.py

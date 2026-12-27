@@ -6,16 +6,20 @@ import os
 import re
 import resource
 import select
+import signal
 import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from collections.abc import Generator, Iterator
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
+
+from app import office, word_preview
 
 SOCKET_PATH = "/run/preview/worker.sock"
 _MIB = 1024 * 1024
@@ -26,6 +30,7 @@ _FIRST_OUTPUT = 15
 _IDLE = 30
 _STREAM_LIMIT = 6 * 3600
 _SLOTS = threading.BoundedSemaphore(2)
+_OPERATIONS = ("info", "video", "audio", "pdf", "heic", *office.WORD, *office.EXCEL)
 
 # FFmpeg's seekable fd: protocol reads stdin directly. No URLs, secondary
 # files, devices, playlists or arbitrary demuxers are needed for playback.
@@ -77,7 +82,7 @@ def _header(status: int, **fields: object) -> bytes:
 
 
 @contextmanager
-def _request(conn: socket.socket) -> Iterator[tuple[int, str, int, float]]:
+def _request(conn: socket.socket) -> Iterator[tuple[int, str, int, float, int, int]]:
     peer = conn.getsockopt(
         socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")
     )
@@ -106,15 +111,27 @@ def _request(conn: socket.socket) -> Iterator[tuple[int, str, int, float]]:
             request = json.loads(data.decode("ascii"))
         except (ValueError, RecursionError):
             raise PreviewError(400) from None
-        if not isinstance(request, dict) or request.keys() != {"op", "page", "start"}:
+        if not isinstance(request, dict):
+            raise PreviewError(400)
+        excel = request.get("op") in office.EXCEL
+        keys = {"op", "page", "start"}
+        if excel:
+            keys.update(("sheet", "column"))
+        if request.keys() != keys:
             raise PreviewError(400)
         op, page, start = request["op"], request["page"], request["start"]
+        sheet, column = request.get("sheet", 1), request.get("column", 1)
         if (
-            op not in ("info", "video", "audio", "pdf", "heic")
+            op not in _OPERATIONS
             or type(page) is not int
-            or not 1 <= page <= _MAX_PAGES
+            or not 1 <= page <= (office.ROW_PAGES if excel else _MAX_PAGES)
+            or type(sheet) is not int
+            or not 1 <= sheet <= office.MAX_SHEETS
+            or type(column) is not int
+            or not 1 <= column <= office.COLUMN_PAGES
             or type(start) not in (float, int)
             or not 0 <= start <= _MAX_SECONDS
+            or (start and op not in ("video", "audio"))
         ):
             raise PreviewError(400)
         file = os.fstat(fd)
@@ -124,9 +141,11 @@ def _request(conn: socket.socket) -> Iterator[tuple[int, str, int, float]]:
         if not file.st_size:
             raise PreviewError(422)
         limit = {"pdf": 256, "heic": 64}.get(op, 1024 * 1024)
-        if file.st_size > limit * _MIB:
+        if file.st_size > (
+            office.INPUT_LIMIT if excel or op in office.WORD else limit * _MIB
+        ):
             raise PreviewError(413)
-        yield fd, op, page, start
+        yield fd, op, page, start, sheet, column
     finally:
         for received in fds:
             os.close(received)
@@ -149,7 +168,13 @@ def _run(
         stderr=subprocess.DEVNULL,
         bufsize=0,
         close_fds=True,
-        env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+        start_new_session=True,
+        env={
+            "LC_ALL": "C",
+            "PATH": "/usr/bin:/bin",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+        },
     )
     assert process.stdout is not None
     try:
@@ -178,7 +203,9 @@ def _run(
     finally:
         process.stdout.close()
         if process.poll() is None:
-            process.kill()
+            # Kill helper processes as well, including Writer's launcher.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
             process.wait(timeout=1)
 
 
@@ -328,10 +355,57 @@ def _image(
     yield jpeg
 
 
+def _word(
+    conn: socket.socket, fd: int, kind: str, page: int, deadline: float
+) -> Iterator[bytes]:
+    def run(command: list[str]) -> bytes:
+        os.lseek(fd, 0, os.SEEK_SET)
+        return _capture(conn, fd, command, deadline)
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        try:
+            path = word_preview.convert(fd, kind, Path(directory), run)
+        except word_preview.InvalidDocument as exc:
+            raise PreviewError(exc.status) from None
+        with path.open("rb") as pdf:
+            yield from _image(conn, pdf.fileno(), "pdf", page, deadline)
+
+
+def _sheet(
+    conn: socket.socket,
+    fd: int,
+    kind: str,
+    sheet: int,
+    page: int,
+    column: int,
+    deadline: float,
+) -> Iterator[bytes]:
+    command = [
+        sys.executable,
+        "-m",
+        "app.sheet_preview",
+        kind,
+        str(sheet),
+        str(page),
+        str(column),
+    ]
+    data = _capture(conn, fd, command, deadline, office.GRID_LIMIT)
+    result = json.loads(data)
+    status = result.get("status")
+    if status != 200:
+        raise PreviewError(status if status in (400, 413, 422) else 503)
+    yield _header(200)
+    yield data
+
+
 def _preview(conn: socket.socket) -> Generator[bytes, None, None]:
-    with _request(conn) as (fd, op, page, start):
+    with _request(conn) as (fd, op, page, start, sheet, column):
         deadline = time.monotonic() + _FIRST_OUTPUT
-        if op == "info":
+        if op in office.WORD:
+            yield from _word(conn, fd, op, page, deadline)
+        elif op in office.EXCEL:
+            yield from _sheet(conn, fd, op, sheet, page, column, deadline)
+        elif op == "info":
             yield _info(conn, fd, deadline)
         elif op in ("video", "audio"):
             yield from _video_audio(conn, fd, op, start, deadline)
@@ -381,7 +455,7 @@ def main() -> None:
     for name, size in (
         (resource.RLIMIT_CORE, 0),
         (resource.RLIMIT_AS, 640 * _MIB),
-        (resource.RLIMIT_FSIZE, _JPEG_LIMIT),
+        (resource.RLIMIT_FSIZE, 48 * _MIB),
     ):
         resource.setrlimit(name, (size, size))
     address = Path(SOCKET_PATH)

@@ -179,3 +179,112 @@ class ViewerTests(ApiFixture):
         with preview.open("rb") as source:
             states = iter([True, False])
             self.assertEqual(list(viewer._stream(source, lambda: next(states))), [])
+
+    async def test_word_and_excel_use_readonly_share_descriptors(self):
+        client = await self.client(self.make_locations("both"))
+        await self.login(client, "reader")
+        args = {"location": "archive", "page": "2"}
+        for extension in ("docx", "doc"):
+            filename = "Report." + extension.upper()
+            (self.shares / "archive" / filename).write_bytes(b"report")
+            with self.worker(b'{"status":200,"pages":3}\n' + JPEG) as result:
+                response = await client.get(
+                    VIEW, params={**args, "op": "word", "path": filename}
+                )
+            self.assertEqual(
+                result.result(), ({"op": extension, "page": 2, "start": 0}, b"report")
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, JPEG)
+            self.assertEqual(response.headers["x-preview-pages"], "3")
+            self.assertEqual(response.headers["content-type"], "image/jpeg")
+        data = {
+            "status": 200,
+            "columns": 2,
+            "pages": 3,
+            "sheets": ["Overview", "Sales"],
+            "rows": [["Amount", "<b>Literal</b>"]],
+        }
+        for extension in ("xlsx", "xlsm", "xls"):
+            name = "Prices." + extension
+            (self.root / name).write_bytes(b"local")
+            (self.shares / "archive" / name).write_bytes(b"archive")
+            with self.worker(b'{"status":200}\n' + json.dumps(data).encode()) as result:
+                response = await client.get(
+                    VIEW,
+                    params={
+                        **args,
+                        "op": "sheet",
+                        "path": name,
+                        "sheet": "2",
+                        "column": "2",
+                    },
+                )
+            self.assertEqual(
+                result.result(),
+                (
+                    {"op": extension, "sheet": 2, "page": 2, "column": 2, "start": 0},
+                    b"archive",
+                ),
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["content-type"], "application/json")
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            grid = response.json()
+            self.assertEqual((grid["startRow"], grid["startColumn"]), (101, 33))
+            self.assertEqual(grid["rows"], data["rows"])
+            self.assertEqual(grid["sheets"], data["sheets"])
+
+    async def test_office_input_validation_precedes_conversion(self):
+        client = await self.client()
+        await self.login(client)
+        with (self.root / "Huge.docx").open("wb") as file:
+            file.truncate(32 * 1024 * 1024 + 1)
+        with patch("app.viewer._worker") as worker:
+            for name, op, params, status in (
+                ("Huge.docx", "word", {}, 413),
+                ("report.docm", "word", {}, 415),
+                ("report.pdf", "word", {}, 415),
+                ("report.docx", "sheet", {}, 415),
+                ("report.xls", "word", {}, 415),
+                ("report.doc", "word", {"sheet": 2}, 400),
+                ("report.xlsx", "sheet", {"page": 10487}, 400),
+                ("report.xlsx", "sheet", {"column": 513}, 400),
+                ("report.xlsx", "sheet", {"sheet": 0}, 400),
+                ("report.xlsx", "sheet", {"start": 1}, 400),
+                ("report.xlsx", "sheet", {"location": "missing"}, 400),
+            ):
+                result = await client.get(
+                    VIEW, params={"path": name, "op": op, **params}
+                )
+                self.assertEqual(result.status_code, status)
+            worker.assert_not_called()
+
+    async def test_sheet_grid_bounds_and_cell_types(self):
+        client = await self.client()
+        await self.login(client)
+        (self.root / "book.xlsx").write_bytes(b"fixture")
+        data = {
+            "status": 200,
+            "sheets": ["Sheet"],
+            "pages": 1,
+            "columns": 1,
+            "rows": [["cell"]],
+        }
+        cases: list[dict[str, object]] = [
+            {"rows": []},
+            {"rows": [["a"], ["a", "b"]]},
+            {"rows": [[None]]},
+            {"rows": [["a"] * 33]},
+            {"sheets": []},
+            {"pages": True},
+            {"columns": 9999},
+        ]
+        for bad in cases:
+            with self.worker(
+                b'{"status":200}\n' + json.dumps({**data, **bad}).encode()
+            ):
+                response = await client.get(
+                    VIEW, params={"path": "book.xlsx", "op": "sheet"}
+                )
+            self.assertEqual(response.status_code, 503)

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { viewerType, formatBlock } from "../app/web/viewer.js";
+import { columnLabel, cellPosition } from "../app/web/workbook.js";
 
 test("viewer routes use the last extension, including camera and Apple formats", () => {
   for (const [kind, names] of Object.entries({
@@ -9,10 +10,23 @@ test("viewer routes use the last extension, including camera and Apple formats",
     audio: ["song.MP3", "sound.wav", "sample.M4A", "audio.flac"],
     heic: ["photo.HEIC", "IMG_1.heif", "picture.hif"],
     pdf: ["scan.PDF"],
+    word: ["report.Docx", "memo.DOC"],
+    sheet: ["Budget & goals.XLSX", "archive.xls", "report.xlsm"],
     bytes: ["README", "diagram.svg", "notes.md", "index.html", "video.mp4.html", "secret.bin"],
   })) {
     for (const name of names) assert.equal(viewerType(name), kind, name);
   }
+});
+
+test("cell addresses navigate across row and column blocks within Excel limits", () => {
+  assert.equal(columnLabel(26), "Z");
+  assert.equal(columnLabel(27), "AA");
+  assert.equal(columnLabel(16384), "XFD");
+  assert.deepEqual(cellPosition("AF100"), { row: 100, col: 32, page: 1, column: 1 });
+  assert.deepEqual(cellPosition(" ai121 "), { row: 121, col: 35, page: 2, column: 2 });
+  assert.deepEqual(cellPosition("XFD1048576"), { row: 1048576, col: 16384, page: 10486, column: 512 });
+  for (const ref of ["A", "A0", "A-1", "XFE1", "A1048577", "=B3", "A1:B2"])
+    assert.equal(cellPosition(ref), null);
 });
 
 test("the text view keeps markup literal and preserves a split UTF-8 character", () => {

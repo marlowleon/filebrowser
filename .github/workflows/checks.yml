@@ -15,10 +15,10 @@ jobs:
         run: |
           python3.12 -m venv .venv
           source .venv/bin/activate
-          pip install --require-hashes --only-binary=:all: -r requirements.txt -r scan.txt
+          pip install --require-hashes --only-binary=:all: -r requirements.txt -r scan.txt -r preview.txt
           pip install httpx==0.29.0 ruff==0.17.8 mypy==2.5.0 pip-audit==2.10.1
           pip check
-          pip-audit --disable-pip --no-deps -r requirements.txt -r scan.txt
+          pip-audit --disable-pip --no-deps -r requirements.txt -r scan.txt -r preview.txt
           ruff format --check app tests
           ruff check app tests
           mypy --ignore-missing-imports --check-untyped-defs app tests
@@ -40,4 +40,4 @@ jobs:
           docker build --target preview -t preview-test .
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777,size=192m \
-            -v "$PWD/tests:/srv/tests:ro" preview-test python -W error -m unittest -v tests.test_preview_worker
+            -v "$PWD/tests:/srv/tests:ro" preview-test python -W error -m unittest -v tests.test_preview_worker tests.test_word_preview tests.test_sheet_preview

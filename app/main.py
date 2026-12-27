@@ -445,6 +445,8 @@ def create_app(
         stack: Annotated[ExitStack, Depends(viewer.resources)],
         page: int = 1,
         start: float = 0,
+        sheet: int = 1,
+        column: int = 1,
     ):
         return viewer.serve(
             request,
@@ -455,6 +457,8 @@ def create_app(
             op,
             page,
             start,
+            sheet,
+            column,
         )
 
     @app.get("/api/download")

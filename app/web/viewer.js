@@ -1,11 +1,15 @@
+import { showWorkbook } from "./workbook.js";
+
 // Only passive image and media types go directly to a browser decoder.
-// PDF pages and HEIF images arrive as pixels from the offline preview service.
+// Documents arrive as rendered pixels or a grid of plain text.
 const direct = /\.(mp4|m4v|mov|webm|mkv|ogv|mp3|wav|oga|ogg|opus|m4a|aac|flac|weba)$/i;
 const blockSize = 32768;
 export function viewerType(name) {
   if (/\.(png|jpe?g|jfif|gif|bmp|webp|avif|ico)$/i.test(name)) return "image";
   if (/\.(heic|heif|hif)$/i.test(name)) return "heic";
   if (/\.pdf$/i.test(name)) return "pdf";
+  if (/\.docx?$/i.test(name)) return "word";
+  if (/\.(xls|xlsx|xlsm)$/i.test(name)) return "sheet";
   if (/\.(mp4|mov|m4v|3gp|3g2|mkv|webm|avi|wmv|flv|mpg|mpeg|m2ts|mts|vob|ogv|hevc|h265|h264|mjpeg)$/i.test(name))
     return "video";
   if (/\.(mp3|aac|m4a|mp2|ac3|eac3|dts|wma|flac|wav|aiff?|ape|wv|amr|caf|ogg|oga|opus|weba)$/i.test(name))
@@ -87,12 +91,13 @@ export function showContent({ file, url, dialog, content, error, api, el, button
 
   function pages(type) {
     let page = 1, count = 1, loading = false, zoom = 0;
+    const paged = type === "pdf" || type === "word";
     const previous = button("Previous page", "chevron-left", () => load(page - 1), "plain square", true);
     const next = button("Next page", "chevron-right", () => load(page + 1), "plain square", true);
     const position = el("input");
     position.type = "number";
     position.min = 1;
-    position.setAttribute("aria-label", type === "pdf" ? "Page number" : "Section number");
+    position.setAttribute("aria-label", paged ? "Page number" : "Section number");
     position.onchange = () => load(position.valueAsNumber);
     position.onkeydown = (event) => { if (event.key === "Enter") position.blur(); };
     const total = el("span");
@@ -112,7 +117,7 @@ export function showContent({ file, url, dialog, content, error, api, el, button
       zoom = Math.max(0, Math.min(5, value));
       picture.dataset.zoom = zoom;
       if (zoom && picture.naturalWidth) {
-        const inset = type === "pdf" ? 24 : 0;
+        const inset = paged ? 24 : 0;
         const fit = Math.min(
           picture.naturalWidth,
           stage.clientWidth - inset,
@@ -146,7 +151,7 @@ export function showContent({ file, url, dialog, content, error, api, el, button
       }
       loading = true;
       previous.disabled = next.disabled = position.disabled = true;
-      message(type === "pdf" ? "Opening page " + number + "…" : "Opening file…");
+      message(paged ? "Opening page " + number + "…" : "Opening file…");
       try {
         let source;
         if (type === "image") {
@@ -174,7 +179,7 @@ export function showContent({ file, url, dialog, content, error, api, el, button
           if (!dialog.open) return;
           stage.replaceChildren(picture);
           scale(zoom);
-          label.textContent = type === "pdf" ? "PDF" : "";
+          label.textContent = type === "word" ? "Word" : type === "pdf" ? "PDF" : "";
         }
         page = number;
         stage.scrollTo(0, 0);
@@ -290,5 +295,7 @@ export function showContent({ file, url, dialog, content, error, api, el, button
   }
 
   if (kind === "video" || kind === "audio") playback();
+  else if (kind === "sheet")
+    showWorkbook({ stage, tools, request, message, failed, signal, el, button, glyph });
   else pages(kind);
 }

@@ -399,4 +399,10 @@
   <rect x="2" y="3.5" width="20" height="13.5" rx="2" />
   <path d="M12 17v3.5m-4 0h8" />
 </symbol>
+<symbol id="network" viewBox="0 0 24 24">
+  <rect x="8" y="2" width="8" height="6" rx="1.5" />
+  <rect x="2" y="16" width="7" height="6" rx="1.5" />
+  <rect x="15" y="16" width="7" height="6" rx="1.5" />
+  <path d="M12 8v4m-6.5 4v-3a1 1 0 0 1 1-1h11a1 1 0 0 1 1 1v3" />
+</symbol>
 </svg>

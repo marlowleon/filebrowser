@@ -126,13 +126,14 @@ function markup(icon) {
     </div>`;
 }
 
-export async function startScan({ path, api, chooseFolder, done, icon, initial }) {
+export async function startScan({ path, api, chooseFolder, done, icon, initial, locationLabel }) {
   const dialog = document.createElement("dialog");
   dialog.className = "scan-dialog";
   dialog.setAttribute("aria-labelledby", "scan-title");
   dialog.innerHTML = markup(icon);
   document.body.append(dialog);
   const $ = (selector) => dialog.querySelector(selector);
+  if (locationLabel) $("#scan-destination").textContent = "Save to · " + locationLabel;
   const tool = (id) => $(`[data-tool="${id}"]`);
   const frame = $(".scan-frame");
   const overlay = $(".scan-overlay");

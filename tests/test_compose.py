@@ -11,9 +11,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class StorageConfigTests(unittest.TestCase):
-    def resolve(self, settings: str):
+    def resolve(self, settings: str, *, extra: bool = False):
         env = os.environ.copy()
-        for name in ("DATA_DIR", "DATA_VOLUME", "COMPOSE_FILE"):
+        for name in (
+            "DATA_DIR",
+            "DATA_VOLUME",
+            "COMPOSE_FILE",
+            "LOCATIONS_DIR",
+            "FILE_LOCATIONS",
+        ):
             env.pop(name, None)
         with TemporaryDirectory() as directory:
             config = Path(directory) / "test.env"
@@ -41,6 +47,22 @@ class StorageConfigTests(unittest.TestCase):
         self.assertEqual([v["target"] for v in worker["volumes"]], ["/run/scan"])
         self.assertNotIn("DATA_VOLUME", web["environment"])
         self.assertNotIn("DATA_DIR", web["environment"])
+        self.assertNotIn("LOCATIONS_DIR", web["environment"])
+        self.assertNotIn("FILE_LOCATIONS", worker.get("environment", {}))
+        shares = [v for v in web["volumes"] if v["target"] == "/shares"]
+        if extra:
+            (share,) = shares
+            self.assertEqual(share["type"], "bind")
+            self.assertEqual(share["source"], "/srv/extra roots")
+            self.assertEqual(share["bind"]["propagation"], "rslave")
+            self.assertFalse(share["bind"].get("create_host_path", False))
+            self.assertEqual(
+                json.loads(web["environment"]["FILE_LOCATIONS"]),
+                [{"id": "archive", "label": "Archive"}],
+            )
+        else:
+            self.assertEqual(shares, [])
+            self.assertEqual(web["environment"]["FILE_LOCATIONS"], "[]")
         (mount,) = [v for v in web["volumes"] if v["target"] == "/files"]
         return mount, model.get("volumes", {})
 
@@ -68,3 +90,14 @@ class StorageConfigTests(unittest.TestCase):
         volume = volumes[mount["source"]]
         self.assertTrue(volume["external"])
         self.assertEqual(volume["name"], "documents-prod")
+
+    def test_extra_locations_keep_both_primary_storage_options(self):
+        extra = """LOCATIONS_DIR='/srv/extra roots'
+FILE_LOCATIONS='[{"id":"archive","label":"Archive"}]'
+"""
+        mount, volumes = self.resolve(extra + "DATA_DIR=/srv/files", extra=True)
+        self.assertEqual(mount["source"], "/srv/files")
+        self.assertEqual(volumes, {})
+        mount, volumes = self.resolve(extra + "DATA_VOLUME=team", extra=True)
+        self.assertTrue(mount["volume"]["nocopy"])
+        self.assertEqual(volumes[mount["source"]]["name"], "team")

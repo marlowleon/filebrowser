@@ -1,5 +1,6 @@
 """HTTP requests against isolated storage and sessions, with no external services."""
 
+import io
 import json
 import os
 import secrets
@@ -23,6 +24,8 @@ ORIGIN = "https://files.example:5555"
 LOGIN = "/api/login"
 SESSION = "/api/session"
 FILES = "/api/files"
+TEAM = {"id": "team", "label": "Team files", "writable": True}
+ARCHIVE = {"id": "archive", "label": "Archive", "writable": False}
 
 
 class ProviderError(Exception):
@@ -43,6 +46,7 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root = base / "files"
         self.state = base / "auth"
+        self.shares = base / "shares"
         self.root.mkdir()
         self.state.mkdir()
         (self.state / "hash").write_text(self.password_hash)
@@ -69,7 +73,12 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
             **extra,
         }
         with patch.dict(os.environ, env, clear=True):
-            return create_app(root=self.root, state=self.state)
+            return create_app(root=self.root, state=self.state, shares=self.shares)
+
+    def make_locations(self, mode="local"):
+        for location in ("team", "archive"):
+            (self.shares / location).mkdir(parents=True)
+        return self.make(mode, FILE_LOCATIONS=json.dumps([TEAM, ARCHIVE]))
 
     async def client(self, app=None):
         return await self.enterAsyncContext(
@@ -104,6 +113,9 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
             {"APP_URL": "http://files.example"},
             {"APP_URL": ORIGIN + "/admin"},
             {"MAX_UPLOAD_MIB": "0"},
+            {"LAN_LOGIN_IP": "files.example"},
+            {"LAN_LOGIN_IP": "192.0.2.5"},
+            {"LAN_LOGIN_IP": "192.168.1.10:80"},
             {"mode": "oidc", "OIDC_WRITERS": '["reader"]'},
             {"mode": "both", "OIDC_WRITERS": "[]", "OIDC_READERS": "[]"},
             {"mode": "oidc", "OIDC_READERS": '"reader"'},
@@ -363,6 +375,303 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await first.post(endpoint, data=payload)).status_code, 200)
         for session in (first, other, local):
             self.assertEqual((await session.get(FILES)).status_code, 200)
+
+    def test_invalid_location_settings_fail_at_startup(self):
+        for settings in (
+            [TEAM, TEAM],
+            [{**TEAM, "id": "local"}],
+            [{**TEAM, "id": "../auth"}],
+            [{**TEAM, "writable": "false"}],
+            [{**TEAM, "local_only": 1}],
+            [{**TEAM, "source": "//nas.example/team"}],
+            [{**TEAM, "filesystem": "unknown"}],
+        ):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                self.make(FILE_LOCATIONS=json.dumps(settings))
+
+    async def test_direct_lan_login_uses_its_own_origin_and_session(self):
+        ip = "192.168.1.10"
+        host = ip + ":5555"
+        lan = "https://" + host
+        app = self.make("both", LAN_LOGIN_IP=ip)
+        client = await self.client(app)
+        self.assertEqual((await client.get(SESSION)).json(), {"mode": "both"})
+        await self.login(client, "writer")
+        canonical_cookie = client.cookies[COOKIE]
+        client.headers["host"] = host
+        # Simulate a replay by deliberately retaining the same cookie.
+        self.assertEqual((await client.get(SESSION)).json(), {"mode": "local"})
+        self.assertEqual((await client.get(FILES)).status_code, 401)
+        self.assertEqual((await client.get("/auth/oidc")).status_code, 404)
+        self.assertEqual((await client.get("/auth/callback")).status_code, 404)
+        self.assertEqual(
+            (await client.post(LOGIN, json=self.credentials)).status_code, 403
+        )
+        client.headers["origin"] = lan
+        profile = await self.login(client)
+        self.assertTrue(profile["local"])
+        self.assertEqual(profile["mode"], "local")
+        self.assertNotEqual(client.cookies[COOKIE], canonical_cookie)
+        self.assertEqual((await client.get(FILES)).status_code, 200)
+        response = await client.post(
+            "/api/mkdir", headers={"origin": ORIGIN}, json={"path": "wrong"}
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse((self.root / "wrong").exists())
+        del client.headers["host"]
+        self.assertEqual((await client.get(FILES)).status_code, 401)
+        for config in (self.make("oidc", LAN_LOGIN_IP=ip), self.make()):
+            client = await self.client(config)
+            self.assertEqual(
+                (await client.get(SESSION, headers={"host": host})).status_code, 400
+            )
+
+    async def test_local_only_share_hidden_and_inaccessible_to_oidc_writers(self):
+        (self.shares / "team").mkdir(parents=True)
+        config = json.dumps([{**TEAM, "local_only": True}])
+        app = self.make("both", FILE_LOCATIONS=config)
+        local, writer = await self.client(app), await self.client(app)
+        self.assertIn(TEAM, (await self.login(local))["locations"])
+        profile = await self.login(writer, "writer")
+        self.assertTrue(profile["write"])
+        self.assertEqual([item["id"] for item in profile["locations"]], ["local"])
+        url = "/api/upload?location=team&path=example"
+        self.assertEqual((await local.post(url, content=b"private")).status_code, 200)
+        response = await writer.get("/api/download?location=team&path=example")
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn("private", response.text)
+        response = await writer.post(
+            "/api/delete?location=team", json={"path": "example"}
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual((self.shares / "team/example").read_bytes(), b"private")
+
+    async def test_location_visibility_and_effective_access(self):
+        app = self.make_locations("both")
+        writer, reader = await self.client(app), await self.client(app)
+        self.assertEqual((await writer.get(SESSION)).json(), {"mode": "both"})
+        for location in ("team", "unknown"):
+            result = await writer.get(FILES, params={"location": location})
+            self.assertEqual(result.status_code, 401)
+        locations = [
+            {"id": "local", "label": "Local files", "writable": True},
+            TEAM,
+            ARCHIVE,
+        ]
+        self.assertCountEqual(
+            (await self.login(writer, "writer"))["locations"], locations
+        )
+        self.assertCountEqual(
+            (await self.login(reader, "reader"))["locations"],
+            [{**item, "writable": False} for item in locations],
+        )
+        for client, location in ((writer, "archive"), (reader, "team")):
+            source = self.shares / location / "file"
+            source.write_bytes(b"unchanged")
+            params = {"location": location, "path": "file"}
+            response = await client.get("/api/download", params=params)
+            self.assertEqual(response.content, b"unchanged")
+            response = await client.post(
+                "/api/star",
+                params={"location": location},
+                json={"path": "file", "starred": True},
+            )
+            self.assertEqual(response.status_code, 200)
+            for action in ("mkdir", "move", "delete", "upload", "scan/pdf"):
+                with self.subTest(location=location, action=action):
+                    denied = await client.post(
+                        "/api/" + action,
+                        params=params,
+                        json={"path": "file", "destination": "other"},
+                    )
+                    self.assertEqual(denied.status_code, 403)
+            self.assertEqual(source.read_bytes(), b"unchanged")
+        query = {"location": "archive", "section": "starred"}
+        self.assertEqual((await reader.get(FILES, params=query)).json()["entries"], [])
+        self.assertEqual(
+            len((await writer.get(FILES, params=query)).json()["entries"]), 1
+        )
+
+    async def test_location_routing_and_independent_libraries(self):
+        client = await self.client(self.make_locations())
+        await self.login(client)
+        team = {"location": "team"}
+        path = "Inbox/report.pdf"
+        local = self.root / path
+        local.parent.mkdir()
+        local.write_bytes(b"local")
+        result = await client.post("/api/mkdir", params=team, json={"path": "Inbox"})
+        self.assertEqual(result.status_code, 200)
+        remote = self.shares / "team" / path
+        result = await client.post(
+            "/api/upload", params={**team, "path": path}, content=b"remote"
+        )
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(remote.read_bytes(), b"remote")
+        self.assertEqual(
+            (await client.get(FILES + "?section=recent")).json()["entries"], []
+        )
+        for params, expected in (
+            ({}, b"local"),
+            ({"location": "local"}, b"local"),
+            (team, b"remote"),
+        ):
+            response = await client.get(
+                "/api/download", params={**params, "path": path}
+            )
+            self.assertEqual(response.content, expected)
+
+        async def paths(location, section):
+            response = await client.get(
+                FILES, params={"location": location, "section": section}
+            )
+            self.assertEqual(response.status_code, 200)
+            return [item["path"] for item in response.json()["entries"]]
+
+        for params in ({}, team):
+            response = await client.post(
+                "/api/star", params=params, json={"path": path, "starred": True}
+            )
+            self.assertEqual(response.status_code, 200)
+        moved = await client.post(
+            "/api/move", params=team, json={"path": "Inbox", "destination": "Sent"}
+        )
+        self.assertEqual(moved.status_code, 200)
+        for section in ("starred", "recent"):
+            self.assertEqual(await paths("team", section), ["Sent/report.pdf"])
+            self.assertEqual(await paths("local", section), [path])
+        moved_back = await client.post(
+            "/api/move", params=team, json={"path": "Sent", "destination": "Inbox"}
+        )
+        self.assertEqual(moved_back.status_code, 200)
+        deleted = await client.post("/api/delete", params=team, json={"path": path})
+        self.assertEqual(deleted.status_code, 200)
+        self.assertFalse(remote.exists())
+        self.assertEqual(local.read_bytes(), b"local")
+        remote.write_bytes(b"replacement")
+        for section in ("starred", "recent"):
+            self.assertEqual(await paths("team", section), [])
+            self.assertEqual(await paths("local", section), [path])
+
+    async def test_scan_saves_and_indexes_in_selected_location_only(self):
+        client = await self.client(self.make_locations())
+        await self.login(client)
+        page = {
+            "size": 3,
+            "corners": [[0, 0], [1, 0], [1, 1], [0, 1]],
+            "mode": "color",
+            "rotation": 0,
+        }
+        headers = {"x-scan-options": json.dumps({"pages": [page], "ocr": False})}
+        path = "receipt.pdf"
+        (self.root / path).write_bytes(b"local")
+        with patch("app.scan_client.process", return_value=b"%PDF-example"):
+            result = await client.post(
+                "/api/scan/pdf",
+                params={"location": "team", "path": path},
+                content=b"abc",
+                headers=headers,
+            )
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual((self.shares / "team" / path).read_bytes(), b"%PDF-example")
+        self.assertEqual((self.root / path).read_bytes(), b"local")
+        for location, expected in (("local", []), ("team", [path])):
+            result = await client.get(
+                FILES, params={"location": location, "section": "scans"}
+            )
+            self.assertEqual([e["path"] for e in result.json()["entries"]], expected)
+
+    async def test_invalid_location_never_defaults_to_local(self):
+        client = await self.client(self.make_locations())
+        await self.login(client)
+        worker = self.enterContext(patch("app.scan_client.process", return_value=b"[]"))
+        for query in (
+            "location=",
+            "location=missing",
+            "location=../auth",
+            "location=team&location=local",
+            "location=team&location=team",
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(
+                    (await client.get(FILES + "?" + query)).status_code, 400
+                )
+                result = await client.post(
+                    "/api/mkdir?" + query, json={"path": "wrong"}
+                )
+                self.assertEqual(result.status_code, 400)
+                result = await client.post("/api/scan/detect?" + query, content=b"abc")
+                self.assertEqual(result.status_code, 400)
+        worker.assert_not_called()
+        result = await client.get("/api/download?location=team&path=../archive/file")
+        self.assertEqual(result.status_code, 400)
+        self.assertFalse((self.root / "wrong").exists())
+        self.assertFalse((self.shares / "team/wrong").exists())
+
+    async def test_automount_matches_open_descriptor_and_rechecks_cached_location(self):
+        config = [{**TEAM, "filesystem": "cifs", "source": "//nas.example/Team files"}]
+        root = self.shares / "team"
+        root.mkdir(parents=True)
+        client = await self.client(self.make(FILE_LOCATIONS=json.dumps(config)))
+        await self.login(client)
+        original = Path.open
+        mount_id = 45
+
+        def proc_files(path, *args, **kwargs):
+            if path.parent == Path("/proc/self/fdinfo"):
+                self.assertTrue(os.path.samestat(os.fstat(int(path.name)), root.stat()))
+                return io.StringIO(f"mnt_id:\t{mount_id}\n")
+            if path == Path("/proc/self/mountinfo"):
+                return io.StringIO(
+                    f"42 1 0:53 / {root} rw - autofs systemd-1 rw\n"
+                    f"45 42 0:54 / {root} rw - cifs //nas.example/Team\\040files rw\n"
+                    f"46 42 0:55 / {root} rw - cifs //nas.example/Wrong rw\n"
+                )
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "open", proc_files):
+            for mount_id, expected in ((42, 503), (45, 200), (46, 503), (45, 200)):
+                result = await client.get(FILES + "?location=team")
+                self.assertEqual(result.status_code, expected)
+                if expected == 503:
+                    denied = await client.post(
+                        "/api/mkdir?location=team", json={"path": "wrong"}
+                    )
+                    self.assertEqual(denied.status_code, 503)
+        self.assertFalse((root / "wrong").exists())
+
+    async def test_upload_rechecks_session_after_slow_storage_sync(self):
+        client = await self.client(self.make_locations())
+        await self.login(client)
+        expire = patch("app.auth.IDLE", 0)
+        with patch(
+            "app.storage.os.fsync", side_effect=lambda fd: self.enterContext(expire)
+        ):
+            result = await client.post(
+                "/api/upload?location=team&path=test", content=b"data"
+            )
+        self.assertEqual(result.status_code, 401)
+        self.assertEqual(list((self.shares / "team").iterdir()), [])
+
+    async def test_offline_locations_never_write_to_mount_placeholders(self):
+        locations = [{**TEAM, "filesystem": "cifs"}, {**ARCHIVE, "writable": True}]
+        placeholder = self.shares / "team"
+        placeholder.mkdir(parents=True)
+        client = await self.client(self.make(FILE_LOCATIONS=json.dumps(locations)))
+        await self.login(client)
+        for name in ("team", "archive"):
+            with self.subTest(location=name):
+                query = {"location": name}
+                response = await client.get(FILES, params=query)
+                self.assertEqual(response.status_code, 503)
+                self.assertNotIn(str(self.shares), response.text)
+                response = await client.post(
+                    "/api/mkdir", params=query, json={"path": "wrong"}
+                )
+                self.assertEqual(response.status_code, 503)
+        self.assertEqual(list(placeholder.iterdir()), [])
+        self.assertFalse((self.shares / "archive").exists())
+        self.assertEqual((await client.get(FILES)).json()["entries"], [])
 
     async def test_scan_uses_selected_folder_and_fails_without_partial_files(self):
         client = await self.client()

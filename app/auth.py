@@ -26,6 +26,13 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def session_key(request: Request, token: str | None = None) -> str:
+    """Bind a cookie to the exact validated host that issued it."""
+    if token is None:
+        token = request.cookies.get(COOKIE, "")
+    return digest(json.dumps([request.headers["host"], token]))
+
+
 def audit(event: str, actor: str = "", path: str = "") -> None:
     print(
         json.dumps(
@@ -117,7 +124,7 @@ class Auth:
             self.attempts.append((now, peer))
 
     def current(self, request: Request) -> Session | None:
-        key = digest(request.cookies.get(COOKIE, ""))
+        key = session_key(request)
         now = time.monotonic()
         with self.lock:
             sess = self.sessions.get(key)
@@ -156,10 +163,10 @@ class Auth:
             sid,
         )
         with self.lock:
-            self.sessions.pop(digest(request.cookies.get(COOKIE, "")), None)
+            self.sessions.pop(session_key(request), None)
             while len(self.sessions) >= 1024:
                 del self.sessions[next(iter(self.sessions))]
-            self.sessions[digest(key)] = session
+            self.sessions[session_key(request, key)] = session
         response.set_cookie(
             COOKIE, key, secure=True, httponly=True, samesite="lax", max_age=LIFETIME
         )
@@ -214,7 +221,7 @@ class Auth:
 
     def logout(self, request: Request, response: Response) -> dict:
         with self.lock:
-            self.sessions.pop(digest(request.cookies.get(COOKIE, "")), None)
+            self.sessions.pop(session_key(request), None)
         response.delete_cookie(COOKIE, secure=True, httponly=True, samesite="lax")
         session = request.state.session
         audit("logout", session.user)

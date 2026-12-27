@@ -1,10 +1,10 @@
 # filebrowser
 
-A self-hosted browser for one shared file tree. The web app serves HTTPS on port 5555. A separate offline worker turns photos into documents. This project is an independent Python implementation inspired by [File Browser](https://github.com/filebrowser/filebrowser). It uses its own API, configuration and identity store.
+A self-hosted browser for local files and mounted network shares. The web app serves HTTPS on port 5555. A separate offline worker turns photos into documents. This project is an independent Python implementation inspired by [File Browser](https://github.com/filebrowser/filebrowser). It uses its own API, configuration and identity store.
 
 - Browse folders, search names recursively, upload by drag and drop, download, rename, move, create folders and delete files or empty folders.
 - Preview common images and small text files. Download other formats, including PDFs, as attachments.
-- Keep personal starred items, recent activity and a history of scans. All authorized accounts see the **same files**.
+- Switch locations and search each one independently. Each location has its own stars, recent activity and scan history for each account.
 - Use a local administrator, OpenID Connect with reader and writer roles, or both.
 - Switch between light, dark and device themes at sign-in or under **Theme** in the sidebar. The default follows your device. Your choice is saved in this browser.
 
@@ -32,7 +32,7 @@ openssl x509 -in private/tls/cert.pem -noout -fingerprint -sha256 -dates
 
 ## Smart Scan
 
-Choose **Start scan**. Take a photo, import JPEG, PNG or WebP images, or open an existing image and choose **Smart Scan**. Camera access requires a supported browser, a trusted secure origin and camera permission. File import is also available on mobile.
+Choose a writable location, then choose **Start scan**. Take a photo, import JPEG, PNG or WebP images, or open an existing image and choose **Smart Scan**. Camera access requires a supported browser, a trusted secure origin and camera permission. File import is also available on mobile.
 
 1. Check the automatic crop. Under **Crop**, drag any corner or use the arrow keys. Reset to the full image if edge detection misses part of a page.
 2. Rotate, adjust the filter, add or reorder pages, and review the preview.
@@ -48,8 +48,11 @@ Edit `.env`, then apply changes with `docker compose up -d --force-recreate --wa
 | Setting | Purpose |
 | --- | --- |
 | `BIND_IP`, `APP_URL` | Host IPv4 address and exact HTTPS origin, including port. The Host and Origin headers must match. Use the matching certificate. |
+| `LAN_LOGIN_IP` | Optional private IPv4 address for local login on port 5555 when `APP_URL` points to a proxy. Use the bound LAN address and a certificate covering it. Disabled in OIDC-only mode. Sign-in sessions and POST origins are specific to each host. |
 | `DATA_DIR` | Host folder or directory on a mounted drive. Defaults to `./files`. |
 | `DATA_VOLUME` | Existing Docker volume name. A nonempty value takes precedence over `DATA_DIR`. |
+| `LOCATIONS_DIR` | Optional dedicated parent directory containing one child per extra location. |
+| `FILE_LOCATIONS` | JSON list of locations to offer alongside Local files. Defaults to an empty list. |
 | `RUN_UID`, `RUN_GID` | Same non-root numeric user and group for both containers. Setup uses the invoking account. |
 | `MAX_UPLOAD_MIB` | Per-file upload limit. Defaults to 1,024 MiB. The service also reserves 256 MiB of free space. |
 | `AUTH_MODE` | `local`, `oidc` or `both`. Local is the default. |
@@ -57,7 +60,7 @@ Edit `.env`, then apply changes with `docker compose up -d --force-recreate --wa
 
 ### Choose where files are stored
 
-Edit the two storage lines in `.env`. Choose one shared root for uploads, downloads and Smart Scan. Filebrowser always sees the selected storage at `/files` inside the web container.
+Set `DATA_DIR` or `DATA_VOLUME` in `.env` to choose the primary storage for uploads, downloads and Smart Scan. The web container sees it at `/files` and the interface calls it **Local files**.
 
 | Storage | `DATA_DIR` | `DATA_VOLUME` |
 | --- | --- | --- |
@@ -77,6 +80,21 @@ docker compose up -d --force-recreate --wait filebrowser
 ```
 
 Switching storage does not move or delete files. Reapply the previous settings to return to the original files. Account settings, stars and recent activity stay in `private/auth/`. Library entries match by relative path, so a matching path in another root can inherit a star or history entry.
+
+### Add network shares alongside Local files
+
+Mount the shares on the Linux host. Keep the SMB login in a protected host credentials file outside this project. Create a dedicated parent directory that contains only the mounts intended for the web service. For example, mount `//nas.example.org/Team` at `/srv/filebrowser-shares/team` and `//nas.example.org/Archive` at `/srv/filebrowser-shares/archive`. Add the following two lines to the private `.env` and recreate the web service.
+
+```dotenv
+LOCATIONS_DIR=/srv/filebrowser-shares
+FILE_LOCATIONS='[{"id":"team","label":"Team","filesystem":"cifs","source":"//nas.example.org/Team","writable":true,"local_only":true},{"id":"archive","label":"Archive","filesystem":"cifs","source":"//nas.example.org/Archive"}]'
+```
+
+- Each `id` selects a direct child of `LOCATIONS_DIR`. Use 1–64 lowercase letters, digits, underscores or hyphens, starting with a letter or digit. Keep IDs and display labels unique. The ID `local` is reserved. Use a new ID when replacing a share to avoid inheriting old history. Up to 128 extra locations are supported.
+- Extra locations default to read-only for all signed-in users. Set `local_only` to `true` to restrict a share to the local account. Set `writable` to `true` to allow writers to make changes where the server permits. All requests to an SMB share use its host mount credentials. Enforce server permissions there, including access to trash by other SMB clients.
+- For a network share, specify both `filesystem` (`cifs`, `smb3`, `nfs` or `nfs4`) and the exact `source` as mounted. Check with `findmnt --mountpoint /srv/filebrowser-shares/team -o FSTYPE,SOURCE`. These checks prevent writes into a missing mount's local directory or a different export. Leaving both fields out allows ordinary directories.
+- The web container receives the parent directory at `/shares` with one-way mount propagation (`rslave`). Use a host filesystem with shared propagation so newly mounted shares reach the running service. Keep host credentials, app state and unrelated mounts outside this directory. The scanner has no access to it.
+- After sign-in, choose **Local files** above the file list or use **Location** in the sidebar. Choose a share before uploading or scanning. **Save to** chooses a folder within that location. Moves, search, stars and history stay within one location. If a share is unavailable, choose **Retry** after restoring the host mount, or switch back to **Local files**.
 
 ### OpenID Connect
 
@@ -102,9 +120,9 @@ Test provider sign-in, sign-out and permissions in a separate browser while `bot
 
 ## Operations and security
 
-- Use a dedicated local filesystem with Linux atomic no-replace rename support. Exclude nested bind mounts, untrusted external writers, system folders, service secrets and the Docker socket. The app rejects hidden names and links, and blocks cross-device traversal.
+- Use storage that supports Linux atomic no-replace rename. Exclude nested bind mounts within a location, untrusted external writers, system folders, service secrets and the Docker socket. The app rejects hidden names and links, and blocks cross-device traversal.
 - The app keeps deleted files under `.filebrowser-trash/<timestamp-random>/` in the selected storage. A host administrator can restore files to unused names or purge expired items. Deleted empty folders are removed immediately. Monitor space and set an appropriate retention policy. Use a separate volume with a quota for large workloads.
-- Back up the selected folder or volume and `private/auth/` with the web service stopped for a consistent snapshot. Protect backups and TLS keys separately. Interrupted uploads can leave hidden scratch files. Inspect and clean those only with the service stopped.
+- Back up each location and `private/auth/` with the web service stopped for a consistent snapshot. Protect backups and TLS keys separately. Interrupted uploads can leave hidden scratch files. Inspect and clean those only with the service stopped.
 - Sessions expire after 30 idle minutes or eight hours. The current architecture uses a single web process and one scanner. It does not provide multi-tenant isolation or high availability.
 - Inspect `docker compose ps` and `docker compose logs filebrowser` for health and structured audit events. Identifiers and paths are hashed. Protect logs and prevent proxies from recording credentials, cookies or callback queries.
 - Treat uploaded content as untrusted. Smart Scan performs document processing. It provides no antivirus screening. Keep clients patched, scan downloads under your organization's policy and avoid exposing this service directly to the internet.
@@ -120,6 +138,7 @@ python3.12 -m venv .venv
 pip install --require-hashes --only-binary=:all: -r requirements.txt -r scan.txt
 pip install httpx==0.29.0 ruff==0.17.8 mypy==2.5.0 pip-audit==2.10.1
 python -W error -m unittest discover -v
+node --test tests/*.test.mjs
 ruff format --check app tests
 ruff check app tests
 mypy --ignore-missing-imports --check-untyped-defs app tests

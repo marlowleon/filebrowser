@@ -12,7 +12,7 @@ import stat
 import threading
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import BinaryIO, TypedDict
@@ -127,14 +127,21 @@ def _entry(path: str, info: os.stat_result) -> Entry:
 
 
 class Storage:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, root_fd: int | None = None):
         self.root = root.absolute()
-        self._info = self.root.lstat()
+        self._info = self.root.lstat() if root_fd is None else os.fstat(root_fd)
         if not stat.S_ISDIR(self._info.st_mode) or os.path.samestat(
             self._info, os.stat("/")
         ):
             raise ValueError("Storage must point to a dedicated directory.")
         self._changes = threading.Lock()
+
+    @property
+    def device(self) -> int:
+        return self._info.st_dev
+
+    def same_root(self, other: "Storage") -> bool:
+        return os.path.samestat(self._info, other._info)
 
     @contextmanager
     def _directory(self, parts: tuple[str, ...]) -> Iterator[int]:
@@ -250,7 +257,9 @@ class Storage:
                 raise
 
     @contextmanager
-    def writer(self, path: str) -> Iterator[BinaryIO]:
+    def writer(
+        self, path: str, *, before_publish: Callable[[], None] | None = None
+    ) -> Iterator[BinaryIO]:
         """Publish a completed stream atomically, never overwriting a destination."""
         parts = _parts(path)
         with _errors(), self._directory(parts[:-1]) as parent:
@@ -268,6 +277,8 @@ class Storage:
                 with self._changes, self._directory(parts[:-1]) as current:
                     if not os.path.samestat(os.fstat(parent), os.fstat(current)):
                         raise StorageError(409, "Folder changed. Please try again.")
+                    if before_publish is not None:
+                        before_publish()
                     _rename(parent, temp, current, parts[-1])
             except BaseException:
                 with suppress(FileNotFoundError):

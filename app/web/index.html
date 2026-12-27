@@ -71,6 +71,7 @@
       <div id="shade" hidden></div>
       <aside id="sidebar">
         <a class="brand" href="/"><img src="/web/logo.svg" alt="" />filebrowser</a>
+        <button id="locationPicker" aria-haspopup="dialog" hidden></button>
         <div class="caption">Workspace</div>
         <nav aria-label="Workspace">
           <button data-section="files"><i data-icon="folder-closed"></i>All files</button>
@@ -124,6 +125,10 @@
           <input type="file" id="uploader" multiple hidden />
         </header>
         <section class="content">
+          <div id="locationBar" class="row" hidden>
+            <button id="currentLocation" class="plain" aria-haspopup="dialog"></button>
+            <span id="locationReadOnly" hidden><i data-icon="lock-keyhole"></i>Read only</span>
+          </div>
           <div class="row heading">
             <div id="breadcrumbs"></div>
             <div class="spacer"></div>

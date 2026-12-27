@@ -14,7 +14,7 @@ COPY requirements.txt .
 RUN pip install --require-hashes --only-binary=:all: -r requirements.txt
 RUN python -m pip uninstall -y pip && rm -rf /usr/local/lib/python3.12/ensurepip
 ENV PYTHONPATH=/opt/oidc
-COPY app/__init__.py app/main.py app/auth.py app/library.py app/storage.py app/scan_client.py ./app/
+COPY app/__init__.py app/main.py app/auth.py app/library.py app/locations.py app/storage.py app/scan_client.py ./app/
 COPY app/web/ ./app/web/
 USER 1000:1000
 EXPOSE 8443

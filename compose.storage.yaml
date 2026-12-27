@@ -1,14 +1,26 @@
-# Only the selected mount is inherited by the web service in compose.yaml.
+# Only the web service inherits these mounts. Keep the primary root at /files.
 services:
   files:
     volumes:
-      - type: bind
+      - &folder
+        type: bind
         source: ${DATA_DIR:-./files}
         target: /files
         bind: {create_host_path: false}
   files-volume:
     volumes:
-      - type: volume
+      - &volume
+        type: volume
         source: workspace
         target: /files
         volume: {nocopy: true}
+  files-shares:
+    volumes:
+      - *folder
+      - &shares
+        type: bind
+        source: ${LOCATIONS_DIR:-./files}
+        target: /shares
+        bind: {create_host_path: false, propagation: rslave}
+  files-volume-shares:
+    volumes: [*volume, *shares]

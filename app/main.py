@@ -4,11 +4,13 @@ import asyncio
 import json
 import os
 import threading
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
+from typing import Annotated, TypeAlias
 from urllib.parse import quote, urlsplit
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import contextmanager_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,6 +20,7 @@ from starlette.requests import ClientDisconnect
 from . import scan_client
 from .auth import Auth, audit, valid_csrf
 from .library import Library
+from .locations import locations
 from .storage import Storage, StorageError
 
 MIB = 1024 * 1024
@@ -85,7 +88,11 @@ def capacity(slots: threading.BoundedSemaphore):
         slots.release()
 
 
-def create_app(root: Path = Path("/files"), state: Path = Path("/auth")) -> FastAPI:
+def create_app(
+    root: Path = Path("/files"),
+    state: Path = Path("/auth"),
+    shares: Path = Path("/shares"),
+) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     origin = os.environ["APP_URL"].rstrip("/")
     target = urlsplit(origin)
@@ -99,43 +106,78 @@ def create_app(root: Path = Path("/files"), state: Path = Path("/auth")) -> Fast
     ):
         raise ValueError("APP_URL must be a single HTTPS origin")
     auth = Auth(state, origin)
-    storage = Storage(root)
-    library = Library(state / "library.db", storage)
+    lan_host = None
+    if lan_ip := os.getenv("LAN_LOGIN_IP"):
+        address = IPv4Address(lan_ip)
+        if not any(
+            address in IPv4Network(network)
+            for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+        ):
+            raise ValueError("LAN_LOGIN_IP must be a private IPv4 address.")
+        if auth.mode != "oidc":
+            lan_host = f"{address}:5555"
+    roots = locations(root, state, shares)
     max_upload = int(os.environ.get("MAX_UPLOAD_MIB", "1024")) * MIB
     if not MIB <= max_upload <= 102400 * MIB:
         raise ValueError("Set MAX_UPLOAD_MIB between 1 and 102400")
+    remote_slots = threading.BoundedSemaphore(16)
     scanner = threading.BoundedSemaphore(1)
     uploads = threading.BoundedSemaphore(4)
     auth.register_oidc(app)
-    reserved = 0
+    reserved: dict[int, int] = {}
 
-    @contextmanager
-    def reserve(size: int):
+    @asynccontextmanager
+    async def reserve(storage: Storage, size: int):
         # Called on the single event loop. Count all pending writes against
         # free space, even if several requests arrive at the same time.
-        nonlocal reserved
-        if reserved + size + 256 * MIB > storage.usage()["free"]:
+        free = (await offload(storage.usage))["free"]
+        device = storage.device
+        total = reserved.get(device, 0) + size
+        if total + 256 * MIB > free:
             raise HTTPException(507, "Insufficient space.")
-        reserved += size
+        reserved[device] = total
         try:
             yield
         finally:
-            reserved -= size
+            reserved[device] -= size
+            if not reserved[device]:
+                del reserved[device]
 
     def recheck(request: Request) -> None:
         if auth.current(request) is not request.state.session:
             raise HTTPException(401, "Please sign in again.")
 
+    async def selected_library(request: Request):
+        # Bound remote operations through the end of a streamed response. Leave
+        # worker threads available for local files and sign-in during NAS outages.
+        location = request.state.location
+        remote = location.id != "local"
+        with (
+            capacity(remote_slots) if remote else nullcontext(),
+            capacity(location.slots) if remote else nullcontext(),
+        ):
+            library = await offload(location.open)
+            recheck(request)
+            yield library
+
+    SelectedLibrary: TypeAlias = Annotated[Library, Depends(selected_library)]
+
     async def authorize(request: Request) -> None:
         path = request.scope["path"]
         if path == "/healthz":
             return
+        hosts = request.headers.getlist("host")
         if (
             request.scope["scheme"] != "https"
-            or request.headers.getlist("host") != [target.netloc]
+            or len(hosts) != 1
+            or hosts[0] not in (target.netloc, lan_host)
             or request.scope.get("root_path")
         ):
             raise HTTPException(400, "Invalid origin.")
+        # Only the canonical origin handles the provider callbacks and OAuth flow.
+        request.state.mode = auth.mode if hosts[0] == target.netloc else "local"
+        if hosts[0] != target.netloc and path.startswith("/auth/"):
+            raise HTTPException(404, "Unknown route.")
         if path == "/auth/logout/backchannel" and request.method == "POST":
             request.state.body = await read(request, 32768)
             return
@@ -145,10 +187,23 @@ def create_app(root: Path = Path("/files"), state: Path = Path("/auth")) -> Fast
         request.state.session = session
         if session is None and path not in ("/api/login", "/api/session"):
             raise HTTPException(401, "Please sign in again.")
+        if path not in ("/api/session", "/api/login", "/api/password", "/api/logout"):
+            chosen = request.query_params.getlist("location")
+            loc = roots.get(chosen[0] if chosen else "local")
+            if (
+                not session
+                or len(chosen) > 1
+                or not loc
+                or not loc.available_to(session)
+            ):
+                raise HTTPException(400, "Unknown storage location.")
+            request.state.location = loc
         if request.method != "POST":
             return
+        if path == "/api/session":
+            raise HTTPException(405, "Use GET for this request.")
         if (
-            request.headers.getlist("origin") != [origin]
+            request.headers.getlist("origin") != ["https://" + hosts[0]]
             or request.headers.get("x-filebrowser") != "1"
             or (
                 path != "/api/login"
@@ -157,7 +212,7 @@ def create_app(root: Path = Path("/files"), state: Path = Path("/auth")) -> Fast
         ):
             raise HTTPException(403, "Refresh this page and try again.")
         if path not in ("/api/login", "/api/logout", "/api/password", "/api/star") and (
-            not session or not session.write
+            not session or not session.write or not request.state.location.writable
         ):
             raise HTTPException(403, "Write access required.")
         if path != "/api/upload" and not path.startswith("/api/scan/"):
@@ -201,14 +256,17 @@ def create_app(root: Path = Path("/files"), state: Path = Path("/auth")) -> Fast
     def profile(request: Request):
         s = request.state.session
         if not s:
-            return {"mode": auth.mode}
+            return {"mode": request.state.mode}
         return {
-            "mode": auth.mode,
+            "mode": request.state.mode,
             "name": s.name,
             "local": s.local,
             "write": s.write,
             "csrf": s.csrf,
             "maxUpload": max_upload,
+            "locations": [
+                loc.profile(s) for loc in roots.values() if loc.available_to(s)
+            ],
         }
 
     @app.post("/api/login")
@@ -226,7 +284,14 @@ def create_app(root: Path = Path("/files"), state: Path = Path("/auth")) -> Fast
         return auth.logout(request, response)
 
     @app.get("/api/files")
-    def files(request: Request, path: str = "", q: str = "", section: str = "files"):
+    def files(
+        request: Request,
+        library: SelectedLibrary,
+        path: str = "",
+        q: str = "",
+        section: str = "files",
+    ):
+        storage = library.storage
         user = request.state.session.user
         if section in {"recent", "starred", "scans"}:
             listing = library.view(user, section)
@@ -237,14 +302,17 @@ def create_app(root: Path = Path("/files"), state: Path = Path("/auth")) -> Fast
                 entry["starred"] = entry["path"] in starred
         else:
             raise HTTPException(400, "Unknown collection.")
-        return {**listing, "usage": storage.usage()}
+        usage = storage.usage()
+        recheck(request)
+        return {**listing, "usage": usage}
 
     @app.get("/api/download")
-    def download(request: Request, path: str):
+    def download(request: Request, path: str, library: SelectedLibrary):
         user = request.state.session.user
-        stream = storage.open_file(path)
+        stream = library.storage.open_file(path)
         try:
             size = os.fstat(stream.fileno()).st_size
+            recheck(request)
             library.record(user, path)
         except Exception:
             stream.close()
@@ -253,11 +321,13 @@ def create_app(root: Path = Path("/files"), state: Path = Path("/auth")) -> Fast
         async def chunks():
             try:
                 while chunk := await offload(stream.read, MIB):
+                    if auth.current(request) is not request.state.session:
+                        return
                     yield chunk
             finally:
-                stream.close()
+                await offload(stream.close)
 
-        audit("download", user, path)
+        audit("download", user, request.state.location.id + "/" + path)
         return StreamingResponse(
             chunks(),
             media_type="application/octet-stream",
@@ -269,10 +339,16 @@ def create_app(root: Path = Path("/files"), state: Path = Path("/auth")) -> Fast
         )
 
     @app.post("/api/upload")
-    async def upload(request: Request, path: str):
+    async def upload(request: Request, path: str, library: SelectedLibrary):
         size = length(request, max_upload)
-        with capacity(uploads), reserve(size):
-            async with contextmanager_in_threadpool(storage.writer(path)) as handle:
+        with capacity(uploads):
+            storage = library.storage
+            async with (
+                reserve(storage, size),
+                contextmanager_in_threadpool(
+                    storage.writer(path, before_publish=lambda: recheck(request))
+                ) as handle,
+            ):
                 async with asyncio.timeout(1800):
                     async for chunk in request.stream():
                         size -= len(chunk)
@@ -284,12 +360,13 @@ def create_app(root: Path = Path("/files"), state: Path = Path("/auth")) -> Fast
                 recheck(request)
             user = request.state.session.user
             await offload(library.record, user, path)
-            audit("upload", user, path)
+            audit("upload", user, request.state.location.id + "/" + path)
         return {"ok": True}
 
     @app.post("/api/{operation}")
-    def modify(request: Request, operation: str):
+    def modify(request: Request, operation: str, library: SelectedLibrary):
         fields = request.state.fields
+        storage = library.storage
         user = request.state.session.user
         path = fields.get("path")
         if not isinstance(path, str):
@@ -306,12 +383,18 @@ def create_app(root: Path = Path("/files"), state: Path = Path("/auth")) -> Fast
             library.delete(path)
         else:
             raise HTTPException(400, "Invalid operation.")
-        audit(operation, user, path)
+        audit(operation, user, request.state.location.id + "/" + path)
         return {"ok": True}
 
     @app.post("/api/scan/{operation}")
-    async def scan(request: Request, operation: str, path: str = ""):
+    async def scan(
+        request: Request,
+        operation: str,
+        library: SelectedLibrary,
+        path: str = "",
+    ):
         with capacity(scanner):
+            storage = library.storage
             opts = parse(request.headers.get("x-scan-options", "{}"))
             preview = operation in ("detect", "render")
             data = await read(
@@ -332,14 +415,20 @@ def create_app(root: Path = Path("/files"), state: Path = Path("/auth")) -> Fast
                 )
 
             def publish():
-                with storage.writer(path) as handle:
+                with storage.writer(
+                    path, before_publish=lambda: recheck(request)
+                ) as handle:
                     handle.write(result)
                 library.record(request.state.session.user, path, scan=True)
 
             recheck(request)
-            with reserve(len(result)):
+            async with reserve(storage, len(result)):
                 await offload(publish)
-            audit("scan." + operation, request.state.session.user, path)
+            audit(
+                "scan." + operation,
+                request.state.session.user,
+                request.state.location.id + "/" + path,
+            )
             return {"ok": True}
 
     app.mount("/web", StaticFiles(directory=WEB), name="web")

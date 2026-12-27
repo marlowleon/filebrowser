@@ -48,6 +48,8 @@ for (const group of document.querySelectorAll(".appearance")) {
 }
 
 let user,
+  drive,
+  ready = false,
   section = "files",
   path = "",
   query = "",
@@ -86,15 +88,31 @@ async function api(url, options = {}) {
   }
   return response;
 }
-const post = async (op, fields = {}) =>
+const post = async (op, fields = {}, scope) =>
   (
-    await api("/api/" + op, {
+    await api(scope ? locationURL("/api/" + op, scope) : "/api/" + op, {
       body: JSON.stringify(fields),
       headers: { "Content-Type": "application/json" },
     })
   ).json();
-const fileURL = (file) => "/api/download?" + new URLSearchParams({ path: file.path });
-const getFiles = async (params) => (await api("/api/files?" + new URLSearchParams(params))).json();
+
+// A new object is created each time a location is entered, even on Back.
+// Work that outlives the view keeps its original target.
+const multiple = () => user.locations.length > 1;
+const writable = (scope) => !!(scope?.writable && user.write);
+const canWrite = (scope = drive) => scope === drive && ready && writable(scope);
+function locationURL(url, scope) {
+  if (!scope?.id) throw new Error("Choose a storage location.");
+  return url + (url.includes("?") ? "&" : "?") + new URLSearchParams({ location: scope.id });
+}
+function mutate(op, fields, scope) {
+  if (scope !== drive || !ready || (op !== "star" && !writable(scope)))
+    throw new Error("This location is unavailable for that action.");
+  return post(op, fields, scope);
+}
+const fileURL = (file) => locationURL("/api/download?" + new URLSearchParams({ path: file.path }), drive);
+const getFiles = async (params, scope = drive) =>
+  (await api(locationURL("/api/files?" + new URLSearchParams(params), scope))).json();
 
 function showMenu(anchor, actions) {
   const menu = $("menu");
@@ -147,6 +165,96 @@ function modal(title, cls = "") {
   dialog.addEventListener("close", () => dialog.remove(), { once: true });
   return { dialog, content, foot, error };
 }
+
+const locationIcon = (item) => (item.id === "local" ? "hard-drive" : "network");
+function locationMark(item) {
+  const mark = el("span", "locationMark");
+  mark.append(glyph(locationIcon(item)));
+  return mark;
+}
+function showLocation() {
+  $("locationPicker").hidden = $("locationBar").hidden = !multiple();
+  if (!multiple()) return;
+  const name = el("span", "locationName");
+  name.append(el("small", "", "Location"), el("bdi", "ellipsis", drive.label));
+  $("locationPicker").replaceChildren(locationMark(drive), name, glyph("chevrons-up-down"));
+  $("currentLocation").replaceChildren(
+    glyph(locationIcon(drive)),
+    el("bdi", "ellipsis", drive.label),
+    glyph("chevron-down"),
+  );
+  for (const id of ["locationPicker", "currentLocation"]) {
+    $(id).title = drive.label;
+    $(id).setAttribute(
+      "aria-label",
+      "Change location · " + drive.label + (writable(drive) ? "" : " · Read only"),
+    );
+  }
+  $("locationReadOnly").hidden = writable(drive);
+}
+
+function chooseLocation() {
+  const { dialog, content, foot } = modal("Choose location", "locationDialog");
+  foot.remove();
+  const list = el("div", "locationChoices");
+  list.setAttribute("role", "group");
+  list.setAttribute("aria-label", "Storage locations");
+  const search = el("input");
+  if (user.locations.length > 6) {
+    const field = el("label", "search");
+    search.type = "search";
+    search.autocomplete = "off";
+    search.placeholder = "Find a location";
+    search.setAttribute("aria-label", search.placeholder);
+    field.append(glyph("search"), search);
+    content.append(field);
+  }
+  content.append(list);
+
+  function filter() {
+    const text = search.value.trim().toLocaleLowerCase();
+    list.replaceChildren();
+    for (const item of user.locations) {
+      if (!item.label.toLocaleLowerCase().includes(text)) continue;
+      const selected = drive.id === item.id;
+      const choice = button("", "", () => {
+        dialog.close();
+        sidebar(false);
+        if (!selected) navigate("files", "", true, item.id);
+        else if (!ready) load();
+        $("currentLocation").focus({ preventScroll: true });
+      });
+      choice.dataset.location = item.id;
+      choice.setAttribute("aria-pressed", String(selected));
+      const label = el("span", "locationName");
+      const kind = item.id === "local" ? "Local storage" : "Network share";
+      label.append(
+        el("bdi", "", item.label),
+        el("small", "", kind + (writable(item) ? " · Read and write" : " · Read only")),
+      );
+      choice.append(locationMark(item), label);
+      if (selected) choice.append(glyph("check"));
+      list.append(choice);
+    }
+    if (!list.childElementCount) list.append(el("p", "", "No matching locations."));
+    list.scrollTop = 0;
+  }
+  search.oninput = filter;
+  dialog.onkeydown = (event) => {
+    const items = [...list.querySelectorAll("button")];
+    if (!items.length) return;
+    if (event.target === search && event.key === "Enter") return items[0].click();
+    if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
+    event.preventDefault();
+    const index = items.indexOf(event.target);
+    const next = event.key === "ArrowDown" ? index + 1 : index < 0 ? -1 : index - 1;
+    items.at(next % items.length).focus();
+  };
+  filter();
+  dialog.showModal();
+  (search.isConnected ? search : list.querySelector('[aria-pressed="true"]'))?.focus();
+}
+$("locationPicker").onclick = $("currentLocation").onclick = chooseLocation;
 
 function edit(title, fields, submit, action, message = "") {
   const { dialog, content, foot, error } = modal(title);
@@ -201,15 +309,18 @@ function edit(title, fields, submit, action, message = "") {
   inputs[0]?.select();
   return dialog;
 }
-function newFolder(folder = path, after = load) {
+function newFolder(folder = path, after = load, scope = drive) {
+  if (!canWrite(scope)) return;
   return edit("New folder", [["Folder name"]], "Create", async (name) => {
-    await post("mkdir", { path: join(folder, name) });
+    await mutate("mkdir", { path: join(folder, name) }, scope);
+    if (scope !== drive) return;
     toast("Folder created");
     await after();
   });
 }
 
-function chooseFolder(start) {
+function chooseFolder(start, scope = drive) {
+  if (!canWrite(scope)) return Promise.resolve(null);
   const { dialog, content, foot, error } = modal("Choose a folder");
   let here = start,
     selected = null,
@@ -226,19 +337,20 @@ function chooseFolder(start) {
     },
     "primary",
   );
-  const create = button("New folder", "folder-plus", () => newFolder(here, () => browse(here)), "");
+  const create = button("New folder", "folder-plus", () => newFolder(here, () => browse(here), scope), "");
   foot.append(create, accept);
   async function browse(folder) {
     const id = ++ticket;
     list.replaceChildren();
     create.disabled = accept.disabled = true;
     error.textContent = "";
-    folderName.textContent = folder ? "All files / " + folder.split("/").join(" / ") : "All files";
+    const root = multiple() ? scope.label : "All files";
+    folderName.textContent = folder ? root + " / " + folder.split("/").join(" / ") : root;
     if (folder)
       list.append(button("Up one level", "arrow-left", () => browse(parent(folder)), "plain pick"));
     try {
-      const data = await getFiles({ path: folder });
-      if (id !== ticket) return;
+      const data = await getFiles({ path: folder }, scope);
+      if (id !== ticket || scope !== drive) return;
       const folders = data.entries.filter((f) => f.kind === "folder");
       for (const item of folders) {
         const row = button("", "folder", () => browse(item.path), "plain pick");
@@ -250,7 +362,7 @@ function chooseFolder(start) {
       here = folder;
       create.disabled = accept.disabled = false;
     } catch (e) {
-      error.textContent = e.message;
+      if (id === ticket) error.textContent = e.message;
     }
   }
   browse(start);
@@ -258,15 +370,22 @@ function chooseFolder(start) {
   return new Promise((resolve) => (dialog.onclose = () => resolve(selected)));
 }
 
-function scan(initial) {
+function scan(initial, scope = drive) {
+  if (!canWrite(scope)) return;
   return startScan({
     path,
-    api,
-    chooseFolder,
+    locationLabel: multiple() ? scope.label : "",
+    api: (url, options) => {
+      if (!canWrite(scope)) throw new Error("Reopen Smart Scan from the original location.");
+      return api(locationURL(url, scope), options);
+    },
+    chooseFolder: (start) => chooseFolder(start, scope),
     icon,
     initial,
     done: async (saved) => {
+      if (scope !== drive) return;
       await navigate("files", parent(saved));
+      if (scope !== drive) return;
       toast("Saved " + saved.split("/").pop());
     },
   });
@@ -298,6 +417,7 @@ const getImage = async (file) => {
   });
 };
 async function preview(file) {
+  const scope = drive;
   const { dialog, content, foot, error } = modal(file.name, "preview");
   const dl = el("a", "button", "Download");
   dl.href = fileURL(file);
@@ -321,14 +441,14 @@ async function preview(file) {
       img.alt = file.name;
       img.src = address;
       content.prepend(img);
-      if (user.write)
+      if (canWrite(scope))
         foot.prepend(
           button(
             "Smart Scan",
             "scan-line",
             () => {
               dialog.close();
-              scan(image);
+              scan(image, scope);
             },
             "primary",
           ),
@@ -344,15 +464,18 @@ async function preview(file) {
   }
 }
 async function star(f) {
-  await post("star", { path: f.path, starred: !f.starred });
-  await load();
+  const scope = drive;
+  await mutate("star", { path: f.path, starred: !f.starred }, scope);
+  if (drive === scope) await load();
 }
 function fileMenu(anchor, f) {
+  const scope = drive;
   const folder = f.kind === "folder";
   const move = async (destination) => {
-    await post("move", { path: f.path, destination });
+    await mutate("move", { path: f.path, destination }, scope);
+    if (drive !== scope) return;
     await load();
-    toast("Moved to " + destination);
+    if (drive === scope) toast("Moved to " + destination);
   };
   showMenu(anchor, [
     [folder ? "Open" : "View details", folder ? "folder-open" : "eye", () => openFile(f)],
@@ -366,16 +489,16 @@ function fileMenu(anchor, f) {
         link.click();
       },
     ],
-    user.write &&
+    canWrite(scope) &&
       !folder &&
-      picture(f) && ["Smart Scan", "scan-line", async () => scan(await getImage(f))],
+      picture(f) && ["Smart Scan", "scan-line", async () => scan(await getImage(f), scope)],
     [f.starred ? "Remove star" : "Add star", "star", () => star(f)],
     (section !== "files" || query) && [
       "Show in folder",
       "folder",
       () => navigate("files", parent(f.path)),
     ],
-    user.write && [
+    canWrite(scope) && [
       "Rename",
       "pencil",
       () =>
@@ -383,15 +506,15 @@ function fileMenu(anchor, f) {
           move(join(parent(f.path), name)),
         ),
     ],
-    user.write && [
+    canWrite(scope) && [
       "Move to…",
       "folder-input",
       async () => {
-        const dest = await chooseFolder(parent(f.path));
+        const dest = await chooseFolder(parent(f.path), scope);
         if (dest !== null) await move(join(dest, f.name));
       },
     ],
-    user.write && [
+    canWrite(scope) && [
       "Delete",
       "trash-2",
       () =>
@@ -400,13 +523,14 @@ function fileMenu(anchor, f) {
           [],
           "Delete",
           async () => {
-            await post("delete", { path: f.path });
+            await mutate("delete", { path: f.path }, scope);
+            if (drive !== scope) return;
             await load();
-            toast("Deleted " + f.name);
+            if (drive === scope) toast("Deleted " + f.name);
           },
           folder
             ? "Remove “" + f.name + "”? Only empty folders can be deleted."
-            : "“" + f.name + "” will move to private trash. A server administrator can recover it.",
+            : "“" + f.name + "” will move to the trash in this location. A server administrator can recover it.",
         ),
       "danger",
     ],
@@ -483,6 +607,9 @@ function fileRow(f) {
   return row;
 }
 function render() {
+  for (const mode of ["grid", "list"])
+    $(mode).setAttribute("aria-pressed", String(grid === (mode === "grid")));
+  if (!entries || !ready) return;
   const sorted = entries.slice();
   if (sortBy !== "activity")
     sorted.sort((a, b) => {
@@ -492,8 +619,6 @@ function render() {
           : a[sortBy] - b[sortBy];
       return reverse ? -diff : diff;
     });
-  for (const mode of ["grid", "list"])
-    $(mode).setAttribute("aria-pressed", String(grid === (mode === "grid")));
   $("sort").querySelector("span").textContent = {
     name: "Name",
     modified: "Modified",
@@ -537,7 +662,7 @@ function render() {
   const [title, caption] = query
     ? ["No results", "Try another name or check the spelling."]
     : {
-        files: user.write
+        files: canWrite()
           ? ["Drop files here to upload", ""]
           : ["No files here", "This folder has no files yet."],
         recent: ["No recent files", "Files you upload or open will appear here."],
@@ -549,12 +674,12 @@ function render() {
   else {
     const details = el("span", "", "or ");
     details.append(
-      button("browse files", "", () => $("uploader").click(), "link"),
+      button("browse files", "", chooseUpload, "link"),
       " on your device",
     );
     empty.append(details);
   }
-  if (!query && section === "scans" && user.write)
+  if (!query && section === "scans" && canWrite())
     empty.append(button("Start scan", "scan-line", () => scan(), "primary"));
   $("items").append(empty);
 }
@@ -583,80 +708,158 @@ function crumbs() {
   }
   box.append(el("h1", "", title));
   box.scrollLeft = box.scrollWidth;
-  document.title = title + " · filebrowser";
+  document.title = title + (multiple() ? " · " + drive.label : "") + " · filebrowser";
 }
+function setUsage(usage) {
+  const meter = document.querySelector(".storage progress");
+  const known = usage?.total > 0 && Number.isFinite(usage.used);
+  meter.hidden = !known;
+  if (!known) {
+    $("percent").textContent = "";
+    $("disk").textContent = "Usage unavailable";
+    return;
+  }
+  const percent = Math.round((usage.used * 100) / usage.total);
+  $("percent").textContent = percent + "%";
+  meter.value = percent;
+  $("disk").textContent = size(usage.used) + " of " + size(usage.total) + " used";
+}
+
+function updateActions() {
+  $("workspace").classList.toggle("readonly", !canWrite());
+  $("banner").hidden = !!(section !== "files" || query || path || !canWrite());
+}
+
+function loadError(message) {
+  setUsage(null);
+  const notice = $("notice");
+  notice.className = "";
+  const error = el("div", "empty locationError");
+  const mark = el("span", "medallion");
+  mark.append(glyph("circle-alert"));
+  const actions = el("div", "row");
+  actions.append(button("Retry", "refresh-cw", load, ""));
+  if (multiple()) actions.append(button("Change location", "network", chooseLocation, ""));
+  error.append(mark, el("strong", "", "Couldn’t load files"), el("span", "", message), actions);
+  notice.replaceChildren(error);
+}
+
 async function load() {
   const id = ++listing;
-  $("notice").textContent = "";
-  $("banner").hidden = !!(section !== "files" || query || path || !user.write);
+  const notice = $("notice");
+  notice.className = "";
+  notice.replaceChildren();
+  // Never leave clickable entries from the previous directory while waiting.
+  $("menu").hidePopover();
+  entries = null;
+  $("items").replaceChildren();
+  $("cards").replaceChildren();
+  $("files").hidden = $("folders").hidden = true;
   document
     .querySelectorAll("[data-section]")
     .forEach((b) => b.classList.toggle("active", section === b.dataset.section));
   crumbs();
+  const waiting = setTimeout(() => {
+    if (id !== listing) return;
+    notice.className = "loading";
+    notice.replaceChildren(glyph("loader-circle"), "Loading files…");
+  }, 350);
   try {
     const data = await getFiles({ path, q: query, section });
     if (id !== listing) return;
     entries = data.entries;
-    const { total, used } = data.usage;
-    const percent = Math.round((used * 100) / (total || 1));
-    $("percent").textContent = percent + "%";
-    document.querySelector("progress").value = percent;
-    $("disk").textContent = size(used) + " of " + size(total) + " used";
-    if (data.truncated)
-      $("notice").textContent = "Showing partial results. Narrow your search or open a subfolder.";
+    setUsage(data.usage);
+    notice.className = "";
+    notice.textContent = data.truncated
+      ? "Showing partial results. Narrow your search or open a subfolder."
+      : "";
+    ready = true;
+    updateActions();
     render();
   } catch (e) {
     if (id !== listing) return;
-    $("notice").textContent = e.message;
-    entries = [];
-    $("files").hidden = $("folders").hidden = true;
+    ready = false;
+    updateActions();
+    loadError(e.message);
+  } finally {
+    clearTimeout(waiting);
   }
 }
 function sidebar(open) {
   $("sidebar").classList.toggle("open", open);
   $("shade").hidden = !open;
 }
-function navigate(to = "files", dest = "", historyEntry = true) {
+function viewState() {
+  return { section, path, query, locationId: drive.id };
+}
+
+function navigate(to = "files", dest = "", historyEntry = true, locationId = drive?.id, text = "") {
   sidebar(false);
   clearTimeout(searchTimer);
+  if (drive?.id !== locationId) {
+    const next = user.locations.find((item) => item.id === locationId);
+    if (!next) {
+      if (!drive) throw new Error("The requested storage location is unavailable.");
+      history.replaceState(viewState(), "", "/");
+      toast("This location is no longer available.");
+      return;
+    }
+    drive = { ...next };
+    ready = false;
+    $("drop").hidden = true;
+    setUsage(null);
+    showLocation();
+  }
   section = to;
   path = dest;
-  $("search").value = query = "";
+  $("search").value = query = text;
   sortBy = to === "files" ? "name" : "activity";
   reverse = false;
-  if (historyEntry) history.pushState({ section, path }, "", "/");
+  updateActions();
+  if (historyEntry) history.pushState(viewState(), "", "/");
+  else history.replaceState(viewState(), "", "/");
   window.scrollTo(0, 0);
   return load();
 }
 
 let uploading = false;
-async function upload(fileList) {
+let pickerTarget, dropTarget;
+const uploadTarget = () => ({ scope: drive, dest: path });
+function chooseUpload() {
+  if (!canWrite()) return;
+  pickerTarget = uploadTarget();
+  $("uploader").click();
+}
+async function upload(fileList, { scope, dest } = uploadTarget()) {
   const files = Array.from(fileList);
   $("uploader").value = "";
-  if (!files.length || !user.write) return;
+  if (!files.length) return;
+  if (!canWrite(scope) || path !== dest) return toast("The folder changed. Select the files again.");
   if (uploading) return toast("Wait for the current upload to finish.");
   uploading = true;
-  const dest = path;
   const failures = [];
+  const context = multiple() ? " · " + scope.label : "";
   try {
     for (const [i, f] of files.entries()) {
-      toast("Uploading " + (i + 1) + " of " + files.length + " · " + f.name, true);
+      toast("Uploading " + (i + 1) + " of " + files.length + context + " · " + f.name, true);
       try {
         if (f.size > user.maxUpload) throw new Error("Maximum size is " + size(user.maxUpload));
-        await api("/api/upload?" + new URLSearchParams({ path: join(dest, f.name) }), { body: f });
+        const url = locationURL("/api/upload?" + new URLSearchParams({ path: join(dest, f.name) }), scope);
+        await api(url, { body: f });
       } catch (e) {
         failures.push(f.name + ": " + e.message);
       }
     }
-    if (path === dest && (section !== "files" || query)) await navigate("files", dest);
-    else await load();
-    toast(
-      failures.length
-        ? failures.length + " failed · " + failures[0]
-        : files.length === 1
-          ? "Uploaded " + files[0].name
-          : files.length + " files uploaded",
-    );
+    if (drive === scope && path === dest) {
+      if (section !== "files" || query) await navigate("files", dest);
+      else await load();
+    }
+    const summary = failures.length
+      ? failures.length + " failed · " + failures[0]
+      : files.length === 1
+        ? "Uploaded " + files[0].name
+        : files.length + " files uploaded";
+    toast(summary + context);
   } finally {
     uploading = false;
   }
@@ -684,8 +887,12 @@ $("sort").onclick = (e) => {
 $("shade").onclick = () => sidebar(false);
 $("burger").onclick = () => sidebar(true);
 $("refresh").onclick = () => load();
-$("upload").onclick = () => $("uploader").click();
-$("uploader").onchange = (e) => upload(e.target.files);
+$("upload").onclick = chooseUpload;
+$("uploader").onchange = (e) => {
+  upload(e.target.files, pickerTarget);
+  pickerTarget = undefined;
+};
+$("uploader").oncancel = () => (pickerTarget = undefined);
 $("mkdir").onclick = () => newFolder(path, () => navigate("files", path));
 $("sideScan").onclick = $("startScan").onclick = () => {
   sidebar(false);
@@ -735,12 +942,15 @@ $("search").oninput = (e) => {
   const text = e.target.value.trim();
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
+    const enteringSearch = !query && text;
     if (section !== "files") {
       section = "files";
       sortBy = "name";
       reverse = false;
     }
     query = text;
+    if (enteringSearch) history.pushState(viewState(), "", "/");
+    else history.replaceState(viewState(), "", "/");
     load();
   }, 240);
 };
@@ -748,7 +958,14 @@ window.addEventListener("pageshow", (e) => {
   if (e.persisted) location.reload();
 });
 window.onpopstate = (e) => {
-  if (user?.csrf) navigate(e.state?.section || "files", e.state?.path || "", false);
+  if (!user?.csrf || !drive) return;
+  if (document.querySelector("dialog[open]")) {
+    history.pushState(viewState(), "", "/");
+    return;
+  }
+  const state = e.state;
+  if (state?.locationId)
+    navigate(state.section, state.path, false, state.locationId, state.query);
 };
 document.addEventListener("keydown", (e) => {
   if (!user?.csrf || document.querySelector("dialog[open]")) return;
@@ -762,11 +979,16 @@ for (const type of ["dragover", "drop", "dragleave", "dragend"])
   window.addEventListener(type, (e) => {
     if (document.querySelector("dialog[open]")) return;
     e.preventDefault();
-    if (!user?.write) return;
-    if (type === "dragover" && e.dataTransfer.types.includes("Files")) $("drop").hidden = false;
-    else if (type === "dragleave" && e.relatedTarget) return;
-    else $("drop").hidden = true;
-    if (type === "drop") upload(e.dataTransfer.files);
+    if (type === "dragover" && e.dataTransfer.types.includes("Files")) {
+      if (!canWrite()) return;
+      dropTarget ??= uploadTarget();
+      $("drop").hidden = false;
+      return;
+    }
+    if (type === "dragleave" && e.relatedTarget) return;
+    $("drop").hidden = true;
+    if (type === "drop" && canWrite()) upload(e.dataTransfer.files, dropTarget);
+    dropTarget = undefined;
   });
 
 $("reveal").onclick = (e) => {
@@ -808,7 +1030,6 @@ async function boot() {
   }
   $("login").hidden = true;
   $("workspace").hidden = false;
-  $("workspace").classList.toggle("readonly", !user.write);
   $("username").textContent = user.name;
   $("avatar").textContent = user.name[0].toUpperCase();
   $("accountType").textContent = user.local
@@ -816,6 +1037,6 @@ async function boot() {
     : user.write
       ? "OpenID"
       : "OpenID · Read only";
-  await navigate("files", "", false);
+  await navigate("files", "", false, "local");
 }
 boot().catch((e) => toast(e.message, true));

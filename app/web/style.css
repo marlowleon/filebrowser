@@ -394,6 +394,138 @@ form input,
   min-height: 84px;
   margin: 0 9px;
 }
+#locationPicker {
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 10px 11px;
+  border-radius: 12px;
+  border-color: var(--line);
+  box-shadow: 0 2px 4px #1b204006;
+  text-align: left;
+  flex-shrink: 0;
+}
+#locationPicker:hover {
+  border-color: var(--highlight-line);
+}
+.locationMark {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  background: var(--tint);
+  color: var(--highlight);
+}
+.locationName {
+  flex: 1;
+  min-width: 0;
+  font-weight: 590;
+  font-size: 14px;
+}
+#locationPicker small {
+  margin-bottom: 2px;
+  font-size: 11px;
+  font-weight: 510;
+}
+#locationPicker > .icon,
+#currentLocation > .icon:last-child {
+  width: 15px;
+  color: var(--muted);
+}
+#locationBar {
+  margin: -8px 0 9px;
+  font-size: 13px;
+}
+#currentLocation {
+  display: flex;
+  justify-content: flex-start;
+  color: var(--secondary);
+  font-weight: 550;
+  padding: 6px 8px;
+  margin-left: -8px;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+}
+#currentLocation .icon:first-child {
+  width: 16px;
+  color: var(--accent);
+}
+#locationReadOnly {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  padding: 4px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--secondary);
+  background: var(--track);
+}
+#locationReadOnly .icon {
+  width: 13px;
+  height: 13px;
+}
+.locationDialog .search {
+  display: flex;
+  width: 100%;
+  margin-bottom: 12px;
+}
+.locationChoices {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  max-height: min(55dvh, 440px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 5px;
+  margin: 0 -5px;
+  scrollbar-width: thin;
+}
+.locationChoices button {
+  width: 100%;
+  padding: 12px;
+  text-align: left;
+  justify-content: flex-start;
+  gap: 12px;
+  white-space: normal;
+}
+.locationChoices small {
+  margin-top: 3px;
+}
+.locationChoices [aria-pressed="true"] {
+  color: var(--highlight);
+  background: var(--tint);
+}
+.locationChoices [aria-pressed="true"] .locationMark {
+  background: var(--surface);
+}
+.locationChoices p {
+  padding: 20px 8px;
+  text-align: center;
+}
+#scan-destination {
+  overflow-wrap: anywhere;
+}
+.locationError .row {
+  justify-content: center;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.locationError .medallion {
+  color: var(--error);
+  background: var(--soft);
+}
+#notice.loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+}
+#notice.loading .icon {
+  animation: scan-spin 0.9s linear infinite;
+}
 .caption {
   margin: 28px 14px 15px;
   text-transform: uppercase;

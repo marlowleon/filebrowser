@@ -37,14 +37,16 @@ services:
     <<: *security
     extends:
       file: compose.storage.yaml
-      service: files${DATA_VOLUME:+-volume}
+      service: files${DATA_VOLUME:+-volume}${LOCATIONS_DIR:+-shares}
     build:
       context: .
       target: web
     environment:
       APP_URL: ${APP_URL:?Run setup.sh first}
+      LAN_LOGIN_IP: ${LAN_LOGIN_IP:-}
       AUTH_MODE: ${AUTH_MODE:?Set AUTH_MODE}
       LOCAL_USERNAME: ${LOCAL_USERNAME:-admin}
+      FILE_LOCATIONS: ${FILE_LOCATIONS:-[]}
       MAX_UPLOAD_MIB: ${MAX_UPLOAD_MIB:-1024}
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
